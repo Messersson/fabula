@@ -676,9 +676,10 @@ test('模式可随时切换，两种模式的输入条与主按钮不同', async
   const project = docEngine.createProject({ title: '模式切换', docType: 'report', mode: 'co' });
 
   const co = (await get(`/docs?id=${project.id}`)).text;
-  assert.match(co, /共创模式：通过对话协作完成本节/);
+  assert.match(co, /共创模式：AI 先追问、给方向/);
   assert.match(co, /✦ AI 续写下一节/);
   assert.match(co, /共创对话/, '共创模式要显示对话线程');
+  assert.match(co, /id="openForm"/, '共创要能一键让 AI 先开口提问，而不是等作者先打字');
 
   const switched = await post('/docs/mode', { csrf: TOKEN, projectId: project.id, mode: 'auto', s: '2' });
   assert.equal(switched.status, 303);
@@ -714,6 +715,84 @@ test('共创对话：追问不落稿、半截话不落稿、成稿落稿并显�
 
   const page = (await get(`/docs?id=${project.id}&s=1`)).text;
   assert.match(page, /class="sec__text"/, '成稿要出现在正文区，而不只在气泡里');
+});
+
+test('共创追问：模型用列表提问也原样保留，并解析出可点的下一步方向', async () => {
+  const project = docEngine.createProject({ title: '共创追问解析', docType: 'report', mode: 'co', brief: '社区养老' });
+
+  // 不按「问：」这两个字提问是常态（markdown 列表、一次问两句）。
+  // 以前识别失败就当不合格稿子，原话丢掉换成模板话——作者看不到 AI 究竟问了什么，对话停在原地。
+  stubModel(() => '- 这一节要覆盖哪类人群？\n- 有没有可用的调研数据？\n\n方向：\n- 先写数据来源与抽样\n- 先给结论再补证据\n- 先摆问题清单');
+  const result = await docEngine.sectionChat({ projectId: project.id, idx: 1, message: '写调研方法' });
+  assert.equal(result.type, 'question');
+  assert.equal(result.options.length, 3, '候选方向要解析出来');
+  assert.match(result.questions.join('\n'), /覆盖哪类人群/);
+
+  const last = docEngine.getProject(project.id).sections[0].chat.slice(-1)[0];
+  assert.equal(last.kind, 'question');
+  assert.match(last.text, /这一节要覆盖哪类人群？/, 'AI 的原话要留在历史里，不能换成模板话');
+
+  const page = (await get(`/docs?id=${project.id}&s=1`)).text;
+  const card = page.match(/<details class="outlinecard"([^>]*)>\s*<summary>💬 共创对话/);
+  assert.ok(card, '共创对话卡要在');
+  assert.match(card[1], /open/, 'AI 正在等作者表态，对话卡不能折起来');
+  assert.match(page, /class="dirbtn"/, '候选方向要渲染成可点按钮');
+  assert.match(page, /<input type="hidden" name="message" value="先写数据来源与抽样">/,
+    '点按钮就是把它当下一条消息发出去');
+
+  // 点方向按钮 = 走 /docs/section/chat 这条路，而且必须带上项目当前的技能勾选，
+  // 不然点一下就把作者的技能槽清空了。
+  const skill = mis.createSkill({
+    name: '方向按钮技能', description: 'x', promptTemplate: 'y', kind: 'method', usageMode: 'support', domain: 'doc',
+  });
+  docEngine.setProjectSkills(project.id, [skill.id]);
+  const withSkill = (await get(`/docs?id=${project.id}&s=1`)).text;
+  assert.ok(withSkill.includes(`name="skillIdsJson" value="[&quot;${skill.id}&quot;]"`), '方向按钮的表单要带技能槽');
+
+  // 成稿那一轮作者已经表态，卡片收回去，别再占屏幕。
+  stubModel(() => longText(4, 600));
+  await post('/docs/section/chat', {
+    csrf: TOKEN, projectId: project.id, idx: '1',
+    skillIdsJson: JSON.stringify([skill.id]), message: '先给结论再补证据',
+  });
+  assert.equal(docEngine.getProject(project.id).sections[0].status, 'done', '点方向按钮要真的接上成稿');
+  const doneCard = (await get(`/docs?id=${project.id}&s=1`)).text
+    .match(/<details class="outlinecard"([^>]*)>\s*<summary>💬 共创对话/);
+  assert.ok(!/open/.test(doneCard[1]), '成稿后对话卡可以折叠');
+});
+
+test('共创收口：方向块不混进正文，落不了稿要把原因写在气泡里', async () => {
+  const project = docEngine.createProject({ title: '共创收口', docType: 'report', mode: 'co', brief: '社区养老' });
+
+  stubModel(() => `${longText(4, 600)}\n\n方向：\n- 补一段对比数据\n- 换一种论证顺序`);
+  const drafted = await docEngine.sectionChat({ projectId: project.id, idx: 1, message: '开始写' });
+  assert.equal(drafted.type, 'draft');
+  const saved = docEngine.getProject(project.id).sections[0].content;
+  assert.ok(!saved.includes('方向：'), '方向是给作者看的，不是正文内容');
+  assert.equal(drafted.options.length, 2, '模型顺手带了方向就仍然给作者可点');
+
+  stubModel(() => '好的。');
+  const half = await docEngine.sectionChat({ projectId: project.id, idx: 1, message: '再改改' });
+  assert.equal(half.type, 'rejected');
+  const last = docEngine.getProject(project.id).sections[0].chat.slice(-1)[0];
+  assert.match(last.note, /这一版还不能落稿/, '没落稿要告诉作者为什么');
+  assert.match((await get(`/docs?id=${project.id}&s=1`)).text, /class="chatmsg__note"/);
+});
+
+test('共创追问接着「AI 提问」列出的清单问，不另起一套', async () => {
+  const project = docEngine.createProject({ title: '共创接清单', docType: 'report', mode: 'co', brief: '社区养老' });
+  // 「AI 提问」产出的是 STORM 清单；共创对话以前从不读它，两套提问各问各的。
+  db.run(`UPDATE doc_projects SET questions_json=? WHERE id=?`,
+    JSON.stringify({ 1: { perspectives: [{ questions: [{ q: '样本量是怎么定的？' }] }] } }), project.id);
+
+  const seen = [];
+  stubModel((options) => {
+    seen.push(String(options.messages?.[0]?.content || ''));
+    return '- 样本量是怎么定的？';
+  });
+  await docEngine.sectionChat({ projectId: project.id, idx: 1, message: '写调研方法' });
+  assert.match(seen[seen.length - 1], /样本量是怎么定的？/, '已列出的待确认问题要进提示词');
+  assert.match(seen[seen.length - 1], /方向[：:]/, '提示词要要求每轮把候选方向交回作者手上');
 });
 
 test('共创起草一次不达标会重写，并把原因写回提示词', async () => {
