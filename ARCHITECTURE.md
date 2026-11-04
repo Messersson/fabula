@@ -14,7 +14,7 @@
 
 | 已有的好底子 | 还缺的三条缝 |
 |---|---|
-| 46 个 lib 模块 + `server.js` / 30.7k 行，零第三方依赖，374 个测试 | **执行缝**：长任务跑在 HTTP 进程内，重启即失联 |
+| 46 个 lib 模块 + `server.js` / 30.8k 行，零第三方依赖，375 个测试 | **执行缝**：长任务跑在 HTTP 进程内，重启即失联 |
 | 任务状态机落库（`generation_runs` / `chapter_runs`），天生支持断点续跑 | **接入缝**：写作调用仍用「一个激活渠道」；评审已按评审员显式传渠道，但池化路由、统一审计与预算尚未收敛成 `ModelGateway` |
 | 领域逻辑（文档/小说/评审）与页面基本分离，`lib/*-engine.js` 可独立调用 | **边界缝**：页面、用例、领域三层混在一起，`docs-page.js` 3141 行里同时在拼 HTML、解表单、调引擎 |
 
@@ -41,7 +41,7 @@
 | 模型接入 | 写作走 `activeChannel()`（单一激活渠道）；评审按每位评审员的 `channelId` 显式传参 | `lib/llm.js:95-112`、`lib/review-engine.js` |
 | 鉴权 | 回环免口令；非回环绑定时强制访问口令（`FABULA_ACCESS_TOKEN` 或启动随机生成），`?access=` 一次性换 HttpOnly Cookie，也接受 `X-Fabula-Access` 头 | `lib/access-gate.js`、`server.js:16,285` |
 | 页面渲染 | 字符串模板 SSR，`docs-page.js` 3141 行、`review-page.js` 979 行 | `lib/docs-page.js`、`lib/review-page.js` |
-| 前后端契约 | 小说前端是编译好的产物（无源码），它只认消息里的 `result.ask.{question,options}` 与 `result.nextSteps[{label,prompt,skill}]`——两者都缺就不画方向按钮，所以「AI 共创断流」多数时候是后端没交付 affordance，不是前端没渲染 | `web/assets/index-*.js`、`lib/handlers-ai.js` |
+| 前后端契约 | 小说前端是编译好的产物（无源码），它只认消息里的 `result.ask.{question,options}` 与 `result.nextSteps[{label,prompt,skill}]`——两者都缺就不画方向按钮，所以「AI 共创断流」多数时候是后端没交付 affordance，不是前端没渲染。技能的完整工作流靠 `SKILL_TEMPLATE_MAP` 按 `builtin_key` 接，**缺一项该技能就只带技能表里的摘要模板跑**（没有输出契约），这类漏接只能靠跑一遍真实会话才看得出来 | `web/assets/index-*.js`、`lib/handlers-ai.js`、`lib/prompts.js` |
 | 规模 | 最大模块 `doc-engine.js` 3885 行 | `wc -l` |
 
 **结论**：这是一个**设计良好的单机系统**。它的可扩展性瓶颈不在代码风格，在三个架构假设——「一个进程」「一个用户」「一个模型渠道」。评审机制已经用「显式渠道参数 + 并行调用」绕开了第三个假设，但写作链路与统一审计仍建立在它之上。

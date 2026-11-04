@@ -116,3 +116,22 @@ test('提示词：纯 JSON 工作流要带 nextSteps，非 JSON 轮次接上可�
   assert.match(chatting.prompts[0], /【给方向时用可点选项】/,
     'chat_ask 这条方向选项提示词此前从未接进链路，非 JSON 轮次现在要带上');
 });
+
+test('设定整理跑完整工作流：有纯 JSON 契约，散文原稿也不再断流', async () => {
+  const book = core.createBook({ title: '共创-设定整理', genre: '科幻', pov: '第三人称' });
+
+  // 此前它只用技能表里那 82 字摘要跑：没有输出契约，模型就把作者原稿顺成一篇散文，
+  // 散文里没有 ask/nextSteps，共创断在「整理完了」之后。
+  const structured = await runTurn({
+    bookId: book.id, message: '这是我写好的设定，整理成资料库', skills: ['设定整理'], reply: SETUP_ARTIFACT,
+  });
+  assert.match(structured.prompts[0], /只整理，不发明/, '要带上 setup_ingest 的完整工作流');
+  assert.match(structured.prompts[0], /"nextSteps"/, '整理完必须给下一步方向');
+  assert.ok(structured.result.bookSetup, '结构化产出照常成设定卡');
+  assert.ok(structured.result.nextSteps.length >= 2);
+
+  const prose = await runTurn({
+    bookId: book.id, message: '再整理一遍', skills: ['设定整理'], reply: '# 静区设定资料库\n规则一：电磁静默区内不能使用无线电。',
+  });
+  assert.ok(prose.result && prose.result.ask.options.length >= 2, '模型偏要写散文时，也要兜住可点的下一步');
+});
