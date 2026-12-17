@@ -34,16 +34,16 @@ after(() => {
 });
 
 // 跑一轮自由对话：返回送给模型的提示词、事件里的 result 卡。
-async function runTurn({ bookId, message, skills, reply }) {
+async function runTurn({ bookId, sessionId = '', message, skills, reply, finishReason = 'stop' }) {
   const prompts = [];
   llm.chatCompletion = async function* (options) {
     prompts.push(options.messages.map((m) => String(m.content || '')).join('\n'));
     yield { type: 'delta', text: typeof reply === 'function' ? reply() : reply };
-    yield { type: 'meta', usage: { prompt_tokens: 5, completion_tokens: 6 }, finishReason: 'stop' };
+    yield { type: 'meta', usage: { prompt_tokens: 5, completion_tokens: 6 }, finishReason };
   };
   const events = [];
   await ai.chatStream(
-    { onEvent: 'chan-1', sessionId: '', bookId, message, skills },
+    { onEvent: 'chan-1', sessionId, bookId, message, skills },
     { send: (line) => events.push(JSON.parse(line)) },
   );
   return {
@@ -101,7 +101,7 @@ test('共创要求纯 JSON 却写成散文时，仍然给作者一条可点的�
   assert.match(result.ask.question, /下一步/);
 });
 
-test('提示词：纯 JSON 工作流要带 nextSteps，非 JSON 轮次接上可点方向的 chat_ask', async () => {
+test('提示词：纯 JSON 工作流要带 nextSteps，非 JSON 轮次接上「下一步」契约', async () => {
   const book = core.createBook({ title: '共创-提示词', genre: '都市悬疑', pov: '第三人称' });
 
   const forced = await runTurn({
@@ -113,8 +113,9 @@ test('提示词：纯 JSON 工作流要带 nextSteps，非 JSON 轮次接上可�
     bookId: book.id, message: '这一章节奏有点平', skills: [],
     reply: JSON.stringify({ ask: '想往哪边调？', options: ['提前爆点', '加一条支线', '压缩过渡'] }),
   });
-  assert.match(chatting.prompts[0], /【给方向时用可点选项】/,
-    'chat_ask 这条方向选项提示词此前从未接进链路，非 JSON 轮次现在要带上');
+  assert.match(chatting.prompts[0], /结尾必须给出下一步/,
+    '非 JSON 轮次要按共创契约交代下一步，否则前端没有按钮可画');
+  assert.match(chatting.prompts[0], /第一条是推荐项/, '推荐项约定必须进提示词，作者才能一键执行');
 });
 
 test('设定整理跑完整工作流：有纯 JSON 契约，散文原稿也不再断流', async () => {
@@ -134,4 +135,228 @@ test('设定整理跑完整工作流：有纯 JSON 契约，散文原稿也不�
     bookId: book.id, message: '再整理一遍', skills: ['设定整理'], reply: '# 静区设定资料库\n规则一：电磁静默区内不能使用无线电。',
   });
   assert.ok(prose.result && prose.result.ask.options.length >= 2, '模型偏要写散文时，也要兜住可点的下一步');
+});
+
+
+// ---------- 纯文本交付：不给方向就是「写完就断」 ----------
+
+test('纯文本正文交付后补上「接下来想做哪一步」，不再停在正文末尾', async () => {
+  // 这条钉住用户报的现象：共创里 AI 写完一段正文，结尾什么都没有，
+  // 前端因为没有 result.nextSteps 而整块不渲染方向按钮。
+  const book = core.createBook({ title: '共创-正文方向', genre: '都市悬疑', pov: '第三人称' });
+  const prose = [
+    '旧宇宙的静态区开始收缩，静区暗斑以肉眼可见的速度缩小，像被无形的手从中心向外撕裂。',
+    '林舟从量子舱中走出，站在全球协调中心大厅中央。代表们陆续醒来，目光落在屏幕上。',
+    '屏幕上，旧宇宙的模型开始崩解：光速抖动消失，静区信号彻底静止，预算耗尽的痕迹在虚空里显现。',
+    '林舟的声音在大厅里回荡，没有人接话。',
+  ].join('\n\n');
+  const { result, hasResult } = await runTurn({ bookId: book.id, message: '继续写下去', reply: prose });
+
+  assert.equal(hasResult, true, '纯文本交付也要发 result，否则前端没有地方画按钮');
+  assert.ok(Array.isArray(result.nextSteps) && result.nextSteps.length >= 2, '必须给出可点的下一步方向');
+  assert.ok(result.nextSteps.every((item) => item.label && item.prompt), '每个方向都要能直接提交');
+});
+
+test('短说明性回答不硬塞写作按钮（避免每句话下面挂一排按钮）', async () => {
+  const book = core.createBook({ title: '共创-短回答', genre: '都市悬疑', pov: '第三人称' });
+  const { hasResult } = await runTurn({
+    bookId: book.id, message: '这段为什么不够紧张？',
+    reply: '主要是缺少时间压力：读者不知道还有多久会出事，悬念就落不下来。',
+  });
+  assert.equal(hasResult, false, '解释性回答不该出现方向按钮');
+});
+
+test('撞到单轮长度上限时明确告知被截断，并给出可继续的方向', async () => {
+  const book = core.createBook({ title: '共创-截断', genre: '都市悬疑', pov: '第三人称' });
+  const cut = '林舟从量子舱中走出，站在全球协调中心大厅中央。屏幕上，旧宇宙的模型开始崩解，林舟的声音在大厅里';
+  const { result } = await runTurn({ bookId: book.id, message: '继续写', reply: cut, finishReason: 'length' });
+
+  assert.ok(Array.isArray(result.sections) && result.sections.some((sec) => /截断/.test(String(sec.h || ''))),
+    '截断必须写清楚，否则作者只看到半句话');
+  assert.ok(Array.isArray(result.nextSteps) && result.nextSteps.length >= 1, '截断后也要能继续');
+});
+
+// ---------- 下一步契约：AI 一步一步带着写 ----------
+
+test('小说侧：正文结尾写「下一步 + 做法」，转成可点按钮且第一项是推荐', async () => {
+  const book = core.createBook({ title: '共创-下一步契约', genre: '都市悬疑', pov: '第三人称' });
+  const reply = [
+    '雨下了一夜。他推开门，街上的灯全灭了。远处有人在喊他的名字，他没有回头。',
+    '',
+    '下一步：顺着喊声往下写',
+    '- 直接续写，让喊声追上来',
+    '- 先交代他为什么不回头',
+    '- 跳到第二天早上，用结果倒推',
+  ].join('\n');
+  const { result, hasResult } = await runTurn({ bookId: book.id, message: '继续写', reply });
+
+  assert.equal(hasResult, true);
+  assert.equal(result.nextSteps.length, 3, '三个做法都要变成按钮');
+  assert.equal(result.nextSteps[0].label, '直接续写，让喊声追上来', '推荐项就是第一条，不加图标前缀');
+  assert.equal(result.nextSteps[0].prompt, '直接续写，让喊声追上来', '点下去发的是干净指令');
+  assert.equal(result.step, '顺着喊声往下写');
+});
+
+test('小说侧：正文中间的「下一步：」不会变成按钮（只认尾部清单）', async () => {
+  const book = core.createBook({ title: '共创-非尾部', genre: '都市悬疑', pov: '第三人称' });
+  const reply = '下一步：这一步他在权衡要不要报警。\n\n雨还在下，他站在门口想了很久，最后把手机放回口袋。';
+  const { result } = await runTurn({ bookId: book.id, message: '写', reply });
+  const steps = (result && result.nextSteps) || [];
+  assert.equal(steps.length, 0, '没有清单就不该产出按钮');
+});
+
+// ---------- 先报方案，再动笔（小说侧） ----------
+
+test('小说侧：说「写第1章」先给方案，正文一个字都不写', async () => {
+  const book = core.createBook({ title: '方案先行书', genre: '都市悬疑', pov: '第三人称' });
+  const planText = [
+    '本章方案：主角顺着令牌线夜探仓库。',
+    '节拍：',
+    '1. 他摸进仓库，发现货架被人动过',
+    '2. 撞见内应，用一句对白把悬念顶起来',
+    '视角与字数：第三人称，约 2400 字',
+    '关键对白：「谁在那儿？」',
+  ].join('\n');
+  const { result, prompts } = await runTurn({ bookId: book.id, message: '写第1章', reply: planText });
+
+  assert.equal(prompts.length, 1, '这一轮只该有一次调用（出方案），不该再调一次写正文');
+  assert.ok(Array.isArray(result.nextSteps) && result.nextSteps.length >= 2, '要给出下一步');
+  assert.match(result.nextSteps[0].label, /按这个方案写/);
+  assert.match(result.nextSteps[0].prompt, /本章方案/, '点按钮时要把方案带回去');
+  assert.equal(result.plan, true, '标记这是方案轮');
+});
+
+test('小说侧：带着「按这个方案写」再来一轮，才真的写正文', async () => {
+  const book = core.createBook({ title: '方案确认书', genre: '都市悬疑', pov: '第三人称' });
+  const prose = [
+    '仓库的铁门被推开一条缝，霉味混着机油味涌出来。',
+    '',
+    '他贴着货架往里走，指尖在积灰上划出一道痕——货架被人动过。',
+  ].join('\n');
+  const { result, prompts } = await runTurn({
+    bookId: book.id, message: '按这个方案写：\n本章方案：夜探仓库', reply: prose,
+  });
+  assert.equal(prompts.length, 1, '确认方案后只调一次（直接写）');
+  assert.ok(!result || !result.plan, '这一轮不是方案轮');
+});
+
+test('出方案失败退回直接写：用户消息只落一次库（不能出现两条一样的「写第1章」）', async () => {
+  const book = core.createBook({ title: '方案失败退回书', genre: '都市悬疑', pov: '第三人称' });
+  const session = core.createSession({ bookId: book.id, title: 't' });
+  let call = 0;
+  llm.chatCompletion = async function* () {
+    call += 1;
+    if (call === 1) throw new Error('模拟方案调用失败'); // 方案那一次失败
+    yield { type: 'delta', text: '仓库的铁门被推开一条缝。' };
+    yield { type: 'meta', usage: { prompt_tokens: 1, completion_tokens: 1 }, finishReason: 'stop' };
+  };
+  await ai.chatStream(
+    { onEvent: 'chan-1', sessionId: session.id, bookId: book.id, message: '写第1章' },
+    { send: () => {} },
+  );
+
+  const rows = db.q(`SELECT role FROM messages WHERE session_id=? ORDER BY created_at, rowid`, session.id);
+  assert.equal(rows.filter((r) => r.role === 'user').length, 1, '用户消息只能有一条');
+  assert.equal(rows.filter((r) => r.role === 'assistant').length, 1, '正文照常落库');
+});
+
+// ---------- 一本书的链路：每一步都要交回方向，走到终点还要给收尾 ----------
+
+test('正文阶段：计划章数没写完 → 推下一章；写完了 → 给收尾方向，不再机械推下一章', async () => {
+  const book = core.createBook({ title: '收尾方向书', genre: '都市悬疑', pov: '第三人称' });
+  core.setBookPlanSettings({ bookId: book.id, totalChapters: 3, chapterWords: 2000 });
+  const prose = '仓库的铁门被推开一条缝。\n\n他贴着货架往里走，指尖在积灰上划出一道痕。';
+
+  // 还没写完（chapter_count = 0 / total = 3）
+  const mid = await runTurn({ bookId: book.id, message: '按这个方案写：\n本章方案：夜探仓库', reply: prose });
+  assert.ok(mid.result.nextSteps.some((s) => /下一章细纲/.test(s.label)), '没写完要继续推下一章');
+
+  // 写完（chapter_count 达到计划章数）
+  db.run(`UPDATE books SET chapter_count=? WHERE id=?`, 3, book.id);
+  const end = await runTurn({ bookId: book.id, message: '按这个方案写：\n本章方案：收线', reply: prose });
+  const labels = end.result.nextSteps.map((s) => s.label);
+  assert.ok(labels.includes('全书体检一遍'), '到终点要给收尾方向');
+  assert.ok(!labels.includes('生成下一章细纲'), '写完了不该还只推下一章');
+});
+
+test('整条链路：从设定到正文，模型不按契约输出也每轮都有方向', async () => {
+  const book = core.createBook({ title: '链路不断书', genre: '都市悬疑', pov: '第三人称' });
+  // 模型故意只吐散文、不给「下一步」清单——最容易被写成「写完就断」的形态
+  const plain = '他推开门，屋里没有人，桌上的茶还是温的。\n\n窗外的雨声压过了脚步声。';
+
+  const stages = [
+    { message: '帮我完善这本书的设定', skills: ['设定整理'] },
+    { message: '写第1章', skills: [] },                       // 方案分支
+    { message: '按这个方案写：\n本章方案：夜探仓库', skills: [] }, // 正文分支
+    { message: '润色这一段对白', skills: ['对白润色'] },
+  ];
+  for (const stage of stages) {
+    const { result } = await runTurn({ bookId: book.id, message: stage.message, skills: stage.skills, reply: plain });
+    const has = !!(result && (result.ask || (Array.isArray(result.nextSteps) && result.nextSteps.length)));
+    assert.ok(has, `「${stage.message}」这一轮没有交出下一步：${JSON.stringify(result)}`);
+  }
+});
+
+// 「换个方向」是方案卡上的第二个按钮。它以前既不过 looksLikeWriteRequest（不出方案），
+// 也不进 writeTurn（不强制给方向），一路落到普通对话里——
+// 模型回一段 200 多字的纯文本新方案，正好被 looksLikeNarrative 当成正文交付，
+// 塞了一组写作按钮；作者点下去写的是旧方案。
+test('小说侧：点「换个方向」要重出一份方案，而不是掉进普通对话', async () => {
+  const book = core.createBook({ title: '换方向书', genre: '都市悬疑', pov: '第三人称' });
+  // 「上一版方案」是按 session 取的，所以这条用例必须带 sessionId——
+  // 真实调用（IPC chat_stream）一定带，测试里省掉就测不到这条能力。
+  const session = core.createSession({ bookId: book.id, title: 't' });
+  const first = '本章方案：主角夜探仓库。\n节拍：\n1. 摸进仓库\n2. 撞见内应\n视角与字数：第三人称，2400 字';
+  const second = '本章方案：改成白天在典当行正面交锋。\n节拍：\n1. 对方上门\n2. 当众翻规则\n视角与字数：第一人称，2600 字';
+
+  await runTurn({ bookId: book.id, sessionId: session.id, message: '写第1章', reply: first });
+  const { result, prompts } = await runTurn({
+    bookId: book.id, sessionId: session.id, message: '这个方案我不满意，换个思路：', reply: second,
+  });
+
+  assert.equal(prompts.length, 1, '重出方案只该有一次调用');
+  assert.equal(result.plan, true, '这一轮要标记为方案轮');
+  assert.ok(Array.isArray(result.nextSteps) && result.nextSteps.length >= 2, '新方案也要给下一步');
+  // 关键是模型看到了上一版，才躲得开
+  assert.match(prompts[0], /上一版方案/, '重出方案时要把上一版喂给模型，否则换个措辞又讲一遍');
+});
+
+test('小说侧：「按这个方案写」不能被误认成要重出方案', async () => {
+  const book = core.createBook({ title: '确认方案书', genre: '都市悬疑', pov: '第三人称' });
+  const prose = '铁门被推开一条缝，霉味混着机油味涌出来。\n\n他贴着货架往里走。';
+  const { result } = await runTurn({
+    bookId: book.id, message: '按这个方案写：\n本章方案：夜探仓库', reply: prose,
+  });
+  assert.ok(!(result && result.plan), '确认方案这一轮不该再出方案卡');
+});
+
+test('小说侧：模型用「问：+ 候选答案」提问时，转成可点的 ask 卡片', async () => {
+  // 以前只有「下一步」能点，AI 反过来问作者时只能手打。
+  // 提示词补了【追问】契约，这里盯住服务端那层翻译：纯文本 → result.ask。
+  const book = core.createBook({ title: '共创-追问', genre: '都市悬疑', pov: '第三人称' });
+  const { result } = await runTurn({
+    bookId: book.id, message: '我想先把主角定下来，再考虑开篇', skills: [],
+    reply: [
+      '先定两件事再动笔。',
+      '',
+      '问：主角开局是主动型还是被动型？',
+      '- 主动型，开局就有明确目标',
+      '- 被动型，被事件推着走',
+      '',
+      '下一步：按默认设定写第一章',
+      '- 直接开写，先给 800 字',
+    ].join('\n'),
+  });
+  assert.ok(result && result.ask, '要产出 ask 卡片');
+  assert.equal(result.ask.question, '主角开局是主动型还是被动型？');
+  assert.deepEqual(result.ask.options, ['主动型，开局就有明确目标', '被动型，被事件推着走']);
+});
+
+test('小说侧：随口一问不转 ask 卡片（那属于交谈，不是让作者做选择）', async () => {
+  const book = core.createBook({ title: '共创-随口问', genre: '都市悬疑', pov: '第三人称' });
+  const { result } = await runTurn({
+    bookId: book.id, message: '这一章节奏有点平', skills: [],
+    reply: '这一章的冲突确实弱了点，你觉得呢？要不我们先把对手的动机补实。',
+  });
+  assert.ok(!result || !result.ask || !result.ask.options, '没有候选答案就不该出卡片');
 });

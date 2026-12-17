@@ -20,10 +20,18 @@ services:
       - FABULA_DB_PATH=/app/runtime/writerx.db
       # SQLite 日志用回滚模式：运行库虽在 Docker 卷内，稳妥优先
       - FABULA_SQLITE_JOURNAL=DELETE
-      - FABULA_IPC_TOKEN=${FABULA_IPC_TOKEN:?set FABULA_IPC_TOKEN before exposing Fabula}
+      # 可选：固定浏览器端 IPC/CSRF 令牌（不给则每次启动随机，旧标签页会自动强刷）。
+      - FABULA_IPC_TOKEN=${FABULA_IPC_TOKEN:-}
       # 容器内看到的来源是网桥地址而不是回环，因此必须带访问口令。
       # 这里留空则由服务启动时随机生成，启动日志会打印带口令的地址。
       - FABULA_ACCESS_TOKEN=${FABULA_ACCESS_TOKEN:-}
+      # 宿主访问地址。容器内固定监听 17381，宿主发布的是 FABULA_PORT（默认 17382）——
+      # 启动横幅按这个打印，否则作者会照着内部端口访问，得到 ERR_CONNECTION_REFUSED。
+      - FABULA_PUBLIC_URL=http://127.0.0.1:${FABULA_PORT:-17382}
+      # 容器里请求来源是网桥地址，回环免密不成立——主界面靠 Cookie 能进，
+      # 但新开一个页面（如评审团）就会重新弹口令。端口只发布到 127.0.0.1，
+      # 所以网桥来源等价于本机：信任它。若把 ports 改成 0.0.0.0 发布，必须删掉这一行。
+      - FABULA_TRUST_PRIVATE=1
 
 volumes:
   fabula_runtime:

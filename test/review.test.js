@@ -554,11 +554,13 @@ test('蒸馏：样本太短要拒绝；正常样本产出可入库、可匹配�
 
 test('页面：开关可切换、评审团可见、报告页显示共识与分歧', async () => {
   review.setEnabled({ enabled: false });
-  const page = await get('/review?workbench=doc');
+  // 分页签之后：开关在「设置」、评审团在「评审团」
+  const page = await get('/review?workbench=doc&tab=settings');
   assert.equal(page.status, 200);
   assert.match(page.text, /机制开关/);
   assert.match(page.text, /默认关闭/);
-  assert.match(page.text, /评审团/);
+  const panelsPage = await get('/review?workbench=doc&tab=panels');
+  assert.match(panelsPage.text, /评审团/);
 
   const toggled = await post('/review/toggle', { csrf: TOKEN, workbench: 'doc', docType: '', enabled: '1' });
   assert.equal(toggled.status, 303);
@@ -950,7 +952,7 @@ test('自动评审：总预算不足一轮时不开跑，并报告已花与未�
     const saved = await post('/review/budget', { csrf: TOKEN, workbench: 'doc', autoBudget: '50000' });
     assert.equal(saved.status, 303);
     assert.equal(review.autoReviewBudget(), 50000);
-    const page = await get('/review?workbench=doc');
+    const page = await get('/review?workbench=doc&tab=settings');
     assert.match(page.text, /name="autoBudget" value="50000"/);
     assert.match(page.text, /自动评审总预算/);
   } finally {
@@ -1517,11 +1519,12 @@ test('页面：评审库能绑定 Skill 到评审员，评审团卡片显示实�
     weights: '论证论据=2',
   });
 
-  const page = await get('/review?workbench=doc');
+  const page = await get('/review?workbench=doc&tab=skills');
   assert.match(page.text, /绑定到评审员/, '要有绑定入口');
   assert.match(page.text, /页面绑定用 Skill/);
   assert.match(page.text, /权重：论证论据×2/, '权重要在页面上可见');
-  assert.match(page.text, /用到的 Skill/, '评审团卡片要显示每位评审员实际用什么');
+  const panelsPage = await get('/review?workbench=doc&tab=panels');
+  assert.match(panelsPage.text, /用到的 Skill/, '评审团卡片要显示每位评审员实际用什么');
 
   const res = await post('/review/skill/bind', {
     csrf: TOKEN, skillId: skill.id, workbench: 'doc', reviewerId: panel.reviewers[0].id,
@@ -1692,7 +1695,7 @@ test('开关：按文档类型独立控制，且能清回「跟随上一级」',
 
 test('页面：能看到并保存「按文档类型」的开关', async () => {
   resetReviewScopes();
-  const page = await get('/review?workbench=doc');
+  const page = await get('/review?workbench=doc&tab=settings');
   assert.match(page.text, /按文档类型单独控制/, '要有类型级开关区');
   assert.match(page.text, /学术论文/, '要列出具体类型');
   assert.match(page.text, /跟随上一级/);
@@ -2038,4 +2041,22 @@ test('评审容错：连接类失败重试一次后继续出报告', async () =>
   assert.equal(reviewerCalls, 6, '3 位评审员各失败一次、各重试一次');
   assert.equal(result.report.scores.length, 3);
   review.deletePanel(panel.id);
+});
+
+test('页面：分页签，一页只放一块', async () => {
+  // 以前作品 + 评审团 + 评审库 + 16 类开关堆在一页，滚到底要好几屏。
+  const works = await get('/review?workbench=doc');
+  assert.ok(works.text.indexOf('class="stats"') < works.text.indexOf('class="pagetabs"'), '概览在页签之上');
+  assert.match(works.text, /作品与轮次/);
+  assert.match(works.text, /选择要评审的作品/);
+  assert.doesNotMatch(works.text, /按文档类型单独控制/, '作品页不该再出现 16 类开关');
+  assert.doesNotMatch(works.text, /新建 \/ 追加评审团/, '作品页不该再出现评审团表单');
+
+  const settings = await get('/review?workbench=doc&tab=settings');
+  assert.match(settings.text, /按文档类型单独控制/, '设置页要能配类型开关');
+  assert.doesNotMatch(settings.text, /选择要评审的作品/, '设置页不该再铺作品列表');
+
+  const panels = await get('/review?workbench=doc&tab=panels');
+  assert.match(panels.text, /新建 \/ 追加评审团/);
+  assert.doesNotMatch(panels.text, /选择要评审的作品/);
 });

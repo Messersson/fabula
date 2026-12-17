@@ -5,6 +5,19 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
+// IPv4 优先 + 放宽单地址连接尝试超时。容器/精简系统常无 IPv6 出口，
+// 而 Node 22 的 autoSelectFamily 每个地址只给 250ms 就换下一个——
+// 跨境网关握手常要 0.4~4s，于是全部被判超时，表现为「curl 正常、应用取不到模型」。
+// 放在入口第一处，保证任何模块发请求之前已生效（llm.js 里也有一份兜底）。
+try {
+  require('node:dns').setDefaultResultOrder('ipv4first');
+  const _net = require('node:net');
+  if (typeof _net.setDefaultAutoSelectFamilyAttemptTimeout === 'function') {
+    const ms = Number.parseInt(process.env.FABULA_CONNECT_ATTEMPT_TIMEOUT_MS || '', 10);
+    _net.setDefaultAutoSelectFamilyAttemptTimeout(Number.isFinite(ms) && ms > 0 ? ms : 1500);
+  }
+} catch (e) { /* 忽略 */ }
 const dbmod = require('./lib/db');
 const DATA_DIR_VISIBLE = () => dbmod.DATA_DIR;
 const glue = require('./lib/glue');
@@ -13,10 +26,21 @@ const accessGate = require('./lib/access-gate');
 
 const PORT = Number(process.env.PORT || process.argv[2] || 17381);
 const BIND = process.env.BIND || '127.0.0.1';
+// 对外可达地址。容器里 PORT 是**内部**端口（17381），宿主发布的是另一个（如 17383）——
+// 横幅如果只打内部端口，作者照着它访问只会得到 ERR_CONNECTION_REFUSED。
+const PUBLIC_URL = String(process.env.FABULA_PUBLIC_URL || '').replace(/\/+$/, '');
 const ACCESS = accessGate.resolveAccess({ bind: BIND, envToken: process.env.FABULA_ACCESS_TOKEN });
+// 容器部署：请求来源是网桥地址，回环免密不成立。端口只发布到 127.0.0.1 时
+// 网桥来源等价于本机，用这个开关显式信任；改成 0.0.0.0 发布必须关掉。
+const TRUST_PRIVATE = process.env.FABULA_TRUST_PRIVATE === '1';
+const remoteTrusted = (address) => accessGate.isLoopback(address)
+  || (TRUST_PRIVATE && accessGate.isPrivateAddress(address));
 const ROOT = __dirname;
 const WEB = path.join(ROOT, 'web');
-const IPC_TOKEN = crypto.randomBytes(32).toString('hex');
+// 部署时可用 FABULA_IPC_TOKEN 固定；没给就每次启动随机（桌面版默认，旧标签页靠 buildKey 自动强刷）。
+// 以前 compose 强制要求这个变量、server 却从不读，运维会以为令牌被固定了。
+const IPC_TOKEN = String(process.env.FABULA_IPC_TOKEN || '').trim()
+  || crypto.randomBytes(32).toString('hex');
 const CONFIG_PATH = process.env.FABULA_CONFIG_PATH
   ? path.resolve(process.env.FABULA_CONFIG_PATH)
   : (fs.existsSync(path.join(DATA_DIR_VISIBLE(), 'config.json'))
@@ -40,6 +64,16 @@ const seedDb = fs.existsSync(path.join(ROOT, 'data', 'writerx.seed.db'))
   : (fs.existsSync(path.join(ROOT, 'data', 'writerx.db'))
     ? path.join(ROOT, 'data', 'writerx.db')
     : dbmod.BUNDLED_SEED);
+// 从备份恢复：必须在开库之前执行（覆盖的是库文件本身）。
+// 只依赖 db 常量（DATA_DIR / DB_PATH），没有排队标记时什么都不做。
+try {
+  const restored = require('./lib/backup').applyArmedRestore();
+  if (restored && restored.applied) {
+    console.log(`[restore] 已从备份恢复数据：快照 ${path.basename(restored.snapshot || '') || '（无旧库）'}，旧目录留底 ${path.basename(restored.oldRoot || '')}`);
+  }
+} catch (error) {
+  console.error('[restore] 备份恢复失败，本次仍按原数据启动：', error && error.message);
+}
 dbmod.open(seedDb);
 const { run, q, one } = require('./lib/db');
 
@@ -116,6 +150,62 @@ const MIME = {
   '.webp': 'image/webp', '.md': 'text/plain', '.wasm': 'application/wasm',
 };
 
+// ---------- 静态资源：压缩与缓存 ----------
+//
+// 以前所有静态资源都是 no-store 且不压缩：2.1MB 前端（主包 732KB）每次刷新全量重下。
+// 文件名本身带内容 hash（index-CS9FKb-w.js），可以放心 immutable 长缓存；
+// 压缩结果按「路径 + mtime」缓存，避免每个请求重算 gzip。
+const COMPRESSIBLE = new Set(['.js', '.css', '.svg', '.json', '.html', '.txt', '.map', '.md', '.wasm']);
+const HASHED_ASSET = /-[A-Za-z0-9_-]{8,}\.(?:js|css|woff2?|png|jpe?g|svg|webp|ico)$/i;
+const compressCache = new Map();
+
+function compressedFor(fp, stat, encoding) {
+  const key = `${fp}|${stat.mtimeMs}|${encoding}`;
+  const hit = compressCache.get(key);
+  if (hit) return hit;
+  const raw = fs.readFileSync(fp);
+  const out = encoding === 'br'
+    ? zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 6 } })
+    : zlib.gzipSync(raw, { level: 6 });
+  compressCache.set(key, out);
+  // 只留最近 200 条：静态文件不多，但别让它无界增长
+  if (compressCache.size > 200) compressCache.delete(compressCache.keys().next().value);
+  return out;
+}
+
+function sendStaticFile(req, res, fp, ext) {
+  const stat = fs.statSync(fp);
+  const headers = {
+    'Content-Type': MIME[ext] || 'application/octet-stream',
+    // 带 hash 的构建产物永不改变：长缓存；其余保持 no-store（可能被就地改）
+    'Cache-Control': HASHED_ASSET.test(path.basename(fp))
+      ? 'public, max-age=31536000, immutable'
+      : 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+    'X-Frame-Options': 'DENY',
+  };
+  if (COMPRESSIBLE.has(ext) && stat.size > 1024) {
+    const accept = String(req.headers['accept-encoding'] || '');
+    const encoding = /\bbr\b/.test(accept) ? 'br' : (/\bgzip\b/.test(accept) ? 'gzip' : '');
+    if (encoding) {
+      let body = null;
+      try { body = compressedFor(fp, stat, encoding); } catch (e) { body = null; }
+      if (body) {
+        headers['Content-Encoding'] = encoding;
+        headers['Vary'] = 'Accept-Encoding';
+        headers['Content-Length'] = body.length;
+        res.writeHead(200, headers);
+        res.end(body);
+        return;
+      }
+    }
+  }
+  headers['Content-Length'] = stat.size;
+  res.writeHead(200, headers);
+  fs.createReadStream(fp).pipe(res);
+}
+
 // ---------- 静态服务 ----------
 function serveStatic(req, res, pathname) {
   let p;
@@ -151,14 +241,7 @@ function serveStatic(req, res, pathname) {
     res.end(html);
     return;
   }
-  res.writeHead(200, {
-    'Content-Type': MIME[ext] || 'application/octet-stream',
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
-    'Referrer-Policy': 'no-referrer',
-    'X-Frame-Options': 'DENY',
-  });
-  fs.createReadStream(fp).pipe(res);
+  sendStaticFile(req, res, fp, ext);
 }
 
 function cookieValue(req, key) {
@@ -286,7 +369,7 @@ const server = http.createServer((req, res) => {
   const u = new URL(req.url, 'http://localhost');
   // 非回环访客先过访问门禁：口令有效才继续，否则连静态页和 IPC token 都拿不到。
   if (ACCESS.token && u.pathname !== '/healthz'
-    && !accessGate.isLoopback(req.socket.remoteAddress)) {
+    && !remoteTrusted(req.socket.remoteAddress)) {
     const queryToken = req.method === 'GET' ? String(u.searchParams.get('access') || '') : '';
     const supplied = queryToken || accessGate.tokenFromRequest(req);
     if (!accessGate.safeEqual(supplied, ACCESS.token)) {
@@ -325,12 +408,24 @@ const server = http.createServer((req, res) => {
     res.end(JSON.stringify({ ok: dbOk, uptime: Math.floor((Date.now() - STARTED_AT) / 1000), db: dbOk }));
     return;
   }
-  const origin = req.headers.origin;
-  if (origin) {
+  // 同源校验：挡跨站表单提交。但 `Origin: null` 是合法来源——
+  // 沙箱 iframe（预览面板）、file:// 页面、某些隐私模式都会发 null，
+  // 以前直接 new URL('null') 抛错，返回一句 "bad origin"，所有表单（删除/保存/评审）全废。
+  // 放行 null 不会削弱防护：真正的门是每进程随机生成的 CSRF token。
+  const origin = String(req.headers.origin || '');
+  if (origin && origin !== 'null') {
     try {
       const expected = req.headers.host;
-      if (new URL(origin).host !== expected) { res.writeHead(403); res.end('cross-origin request blocked'); return; }
-    } catch (e) { res.writeHead(403); res.end('bad origin'); return; }
+      if (new URL(origin).host !== expected) {
+        res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end('跨站请求被拒绝（origin 与 host 不一致）');
+        return;
+      }
+    } catch (e) {
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(`来源无法识别，请求被拒绝（origin=${origin.slice(0, 60)}）`);
+      return;
+    }
   }
   if (req.method === 'POST' && u.pathname.startsWith('/ipc/')) {
     if (!ipcAuthorized(req)) {
@@ -358,9 +453,15 @@ const server = http.createServer((req, res) => {
   }
   // 文档工作台与技能广场：服务端直渲染的平行页面，与官方小说前端互不影响。
   if (u.pathname === '/docs' || u.pathname.startsWith('/docs/')) {
-    const docsPage = require('./lib/docs-page');
-    docsPage.handleDocs(req, res, u.pathname, IPC_TOKEN)
-      .then((handled) => { if (!handled && !res.writableEnded) serveStatic(req, res, u.pathname); })
+    // 「导入已有稿件」是独立页面（表单较大），优先由它自己处理。
+    const docImport = require('./lib/doc-import');
+    docImport.handleImport(req, res, u.pathname, IPC_TOKEN)
+      .then(async (handled) => {
+        if (handled || res.writableEnded) return;
+        const docsPage = require('./lib/docs-page');
+        const done = await docsPage.handleDocs(req, res, u.pathname, IPC_TOKEN);
+        if (!done && !res.writableEnded) serveStatic(req, res, u.pathname);
+      })
       .catch((error) => {
         console.log('[docs] ERR', error && error.message);
         if (!res.writableEnded) { res.writeHead(500); res.end('docs error'); }
@@ -385,6 +486,31 @@ const server = http.createServer((req, res) => {
       .catch((error) => {
         console.log('[review] ERR', error && error.message);
         if (!res.writableEnded) { res.writeHead(500); res.end('review error'); }
+      });
+    return;
+  }
+  // 书籍回收站：前端「删除」是软删除，但官方前端没有书籍级回收站入口
+  // （它调 list_trash/clear_trash 时总带 bookId，只会命中文件回收站），
+  // 于是软删除的书永远清不掉。这里补一个服务端直渲染的页面。
+  if (u.pathname === '/trash' || u.pathname.startsWith('/trash/')) {
+    const trashPage = require('./lib/trash-page');
+    trashPage.handleTrash(req, res, u.pathname, IPC_TOKEN)
+      .then((handled) => { if (!handled && !res.writableEnded) serveStatic(req, res, u.pathname); })
+      .catch((error) => {
+        console.log('[trash] ERR', error && error.message);
+        if (!res.writableEnded) { res.writeHead(500); res.end('trash error'); }
+      });
+    return;
+  }
+  // 备份与恢复：导出只有前端「导出全部数据」的入口，恢复没有任何入口。
+  // 页面由服务端直渲染（web/ 无源码），恢复在重启、开库之前执行（见文件头部）。
+  if (u.pathname === '/backup' || u.pathname.startsWith('/backup/')) {
+    const backupPage = require('./lib/backup');
+    backupPage.handleBackup(req, res, u.pathname, IPC_TOKEN)
+      .then((handled) => { if (!handled && !res.writableEnded) serveStatic(req, res, u.pathname); })
+      .catch((error) => {
+        console.log('[backup] ERR', error && error.message);
+        if (!res.writableEnded) { res.writeHead(500); res.end('backup error'); }
       });
     return;
   }
@@ -416,16 +542,24 @@ purgeBuiltin();
 
 server.listen(PORT, BIND, () => {
   const cfg = require('./lib/llm').activeChannel();
+  const shownUrl = PUBLIC_URL || `http://${/^0\.0\.0\.0$/.test(BIND) ? '127.0.0.1' : BIND}:${PORT}`;
   console.log('┌──────────────────────────────────────────────────┐');
   console.log('│ Fabula 离线版 已启动                                │');
-  console.log(`│ 打开: http://${BIND}:${PORT}                   │`);
   console.log(`│ 当前渠道: ${(cfg && (cfg.label || cfg.id)) || '（未配置，请在设置→渠道管理添加）'} `);
   console.log('└──────────────────────────────────────────────────┘');
+  console.log(`[url] 打开: ${shownUrl}`);
   if (ACCESS.token) {
     const source = ACCESS.source === 'env' ? '环境变量 FABULA_ACCESS_TOKEN' : '本次启动自动生成（重启会变）';
     console.log(`[access] 非本机访客需要访问口令（来源：${source}）`);
     if (ACCESS.source === 'generated') console.log(`[access] 口令：${ACCESS.token}`);
-    console.log(`[access] 首次访问 http://<本机IP>:${PORT}/?access=<口令>，之后走 HttpOnly cookie；127.0.0.1 免密。`);
+    const base = PUBLIC_URL || `http://<本机IP>:${PORT}`;
+    console.log(`[access] 首次访问 ${base}/?access=<口令>，之后走 HttpOnly cookie。`);
+    if (TRUST_PRIVATE) console.log('[access] 已信任内网来源（FABULA_TRUST_PRIVATE=1）：容器部署下本机访问不再要求口令。');
+    // 回环免密只对「直接监听回环」成立；容器端口发布后，容器看到的来源是网桥地址，
+    // 所以宿主用 127.0.0.1 访问照样要口令。这句话以前写反了，害人找不到口令。
+    if (!TRUST_PRIVATE && !/^127\.|^localhost$/.test(BIND)) {
+      console.log('[access] 注意：端口发布/非回环监听时，宿主访问也会被要求带口令（容器看到的来源不是回环）。');
+    }
   }
 });
 
@@ -462,3 +596,16 @@ function shutdown(signal) {
 }
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
+
+// 全局兜底：以前一个漏网的 Promise 拒绝就能让进程直接消失，
+// 日志里只剩 Node 默认堆栈，正在跑的长任务与内存态全丢。
+// 未捕获异常按「记日志 → 关库 → 退出」处理（容器会重启，启动恢复接手续跑）；
+// 未处理的 Promise 拒绝只记日志不退出——多数是旁路增强失败，不该拖垮服务。
+process.on('uncaughtException', (error) => {
+  console.error('[fatal] 未捕获异常，进程即将退出：', (error && (error.stack || error.message)) || error);
+  try { dbmod.close(); } catch (e) {}
+  setTimeout(() => process.exit(1), 200).unref();
+});
+process.on('unhandledRejection', (reason) => {
+  console.error('[warn] 未处理的 Promise 拒绝：', (reason && (reason.stack || reason.message)) || reason);
+});

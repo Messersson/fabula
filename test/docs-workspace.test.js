@@ -470,12 +470,14 @@ test('全托管：连续两节失败停机；预算暂停可续跑', async () =>
   assert.equal(orch.getRun(paused.runId).status, 'completed');
 });
 
-test('删除项目时状态机记录一并清理', async () => {
+test('彻底删除项目时状态机记录一并清理', async () => {
   const project = docEngine.createProject({ title: '清理测试', docType: 'report', mode: 'auto' });
   stubModel(() => longText(1, 600));
   const result = await docEngine.generateDocProject({ projectId: project.id, maxRetries: 1, retryBaseDelayMs: 1 });
   assert.ok(result.runId, '先产生一条任务记录');
   docEngine.deleteProject(project.id);
+  assert.equal(docEngine.getProject(project.id), null, '软删除后工作台已看不到它');
+  docEngine.purgeProject(project.id);
   assert.equal(docEngine.getProject(project.id), null);
   assert.equal(orch.getRun(result.runId), null, 'generation_runs 一并清理');
   assert.equal(Number(db.one(`SELECT COUNT(*) AS n FROM chapter_runs WHERE run_id=?`, result.runId).n), 0);
@@ -515,7 +517,7 @@ test('页面路由：列表/创建/工作台/导出 + CSRF 防线', async () => 
   assert.match(workspace.text, /AI 全托管/, '模式胶囊存在');
   // 共创模式做逐节推进，不做整篇批量（整篇批量是全托管的语义）。
   assert.match(workspace.text, /AI 续写下一节/, '共创模式含单步续写入口');
-  assert.ok(!workspace.text.includes('⚙ 整篇生成'), '共创模式不应出现整篇生成按钮');
+  assert.ok(!workspace.text.includes('/docs/generate'), '共创模式不应出现整篇生成表单');
 
   // 手工保存小节。
   const saved = await post('/docs/section/save', {
@@ -572,11 +574,11 @@ test('技能勾选注入生成提示词，并持久化到项目', async () => {
     domain: 'doc',
   });
   // 域隔离：novel 域技能不得绑进文档项目。
-  const novelSkill = mis.createSkill({ name: '小说技能', description: 'x', promptTemplate: 'y', kind: 'method', domain: 'novel' });
+  const novelSkill = mis.createSkill({ name: '小说技能', description: 'x', promptTemplate: '用短句、少形容词。', kind: 'method', domain: 'novel' });
   const project = docEngine.createProject({
     title: '技能注入测试', docType: 'report', mode: 'co', skillIds: [skill.id, novelSkill.id],
   });
-  assert.deepEqual(project.skillIds, [skill.id], '跨域的 novel 技能被过滤，doc 技能保留');
+  assert.deepEqual(project.skillIds, [skill.id], '跨工作台的技能被过滤，只留文档技能');
 
   const seen = [];
   stubModel((options) => {
@@ -587,6 +589,7 @@ test('技能勾选注入生成提示词，并持久化到项目', async () => {
   const draftPrompt = findPrompt(seen, '【本节任务】');
   assert.match(draftPrompt, /【叠加技能：竞品分析框架】/, '起草提示词必须注入勾选的技能模板');
   assert.match(draftPrompt, /波特五力/);
+  assert.doesNotMatch(draftPrompt, /小说技能/, '小说技能不该进文档提示词');
 
   // 解绑后不再注入。
   docEngine.setProjectSkills(project.id, []);
@@ -595,18 +598,20 @@ test('技能勾选注入生成提示词，并持久化到项目', async () => {
   assert.ok(revisePrompt && !revisePrompt.includes('【叠加技能'), '解绑后不得再注入');
 });
 
-test('技能域隔离：文档工作台只勾选 doc 域技能，小说技能不可见', async () => {
-  const novelSkill = mis.createSkill({ name: '小说专属技能', description: '小说用', promptTemplate: '小说提示', kind: 'method', domain: 'novel' });
-  const docSkill = mis.createSkill({ name: '文档专属技能', description: '文档用', promptTemplate: '文档提示', kind: 'method', domain: 'doc' });
+test('技能按工作台隔离：文档工作台只列文档技能，小说技能不可见', async () => {
+  mis.createSkill({ name: '小说专属技能', description: '小说用', promptTemplate: '小说提示', kind: 'method', domain: 'novel' });
+  mis.createSkill({ name: '文档专属技能', description: '文档用', promptTemplate: '文档提示', kind: 'method', domain: 'doc' });
+  mis.createSkill({ name: '小说文风卡', description: '语感', promptTemplate: '短句', kind: 'style', domain: 'novel' });
 
   // 默认（不传 domain）= 小说域。
   assert.equal(mis.createSkill({ name: '默认域技能', description: 'x', promptTemplate: 'y' }).domain, 'novel');
 
-  const project = docEngine.createProject({ title: '域隔离文档', docType: 'report', mode: 'co' });
+  const project = docEngine.createProject({ title: '技能隔离文档', docType: 'report', mode: 'co' });
   const workspace = docsPage.renderProjectPage(project.id, { csrf: 't' });
-  // 文档技能在勾选菜单里可见；小说技能不可见。
+  // 文档工作台只列文档技能：小说技能（含小说文风卡）不该出现在这里。
   assert.match(workspace, /文档专属技能/, 'doc 域技能必须出现在文档工作台');
-  assert.ok(!workspace.includes('小说专属技能'), 'novel 域技能不得混入文档工作台');
+  assert.ok(!workspace.includes('小说专属技能'), '小说技能不得混入文档工作台');
+  assert.ok(!workspace.includes('小说文风卡'), '小说文风卡也不得混入');
 });
 
 test('状态页兼容文档任务：标题、进度单位与续跑入口', async () => {
@@ -677,7 +682,7 @@ test('模式可随时切换，两种模式的输入条与主按钮不同', async
 
   const co = (await get(`/docs?id=${project.id}`)).text;
   assert.match(co, /共创模式：AI 先追问、给方向/);
-  assert.match(co, /✦ AI 续写下一节/);
+  assert.match(co, /AI 续写下一节/);
   assert.match(co, /共创对话/, '共创模式要显示对话线程');
   assert.match(co, /id="openForm"/, '共创要能一键让 AI 先开口提问，而不是等作者先打字');
 
@@ -688,8 +693,8 @@ test('模式可随时切换，两种模式的输入条与主按钮不同', async
 
   const auto = (await get(`/docs?id=${project.id}&s=2`)).text;
   assert.match(auto, /全托管模式：逐节指示修改/);
-  assert.match(auto, /⚙ 整篇生成/);
-  assert.ok(!auto.includes('✦ AI 续写下一节'), '全托管不显示单步续写');
+  assert.match(auto, /整篇生成/);
+  assert.ok(!auto.includes('AI 续写下一节'), '全托管不显示单步续写');
 });
 
 test('共创对话：追问不落稿、半截话不落稿、成稿落稿并显示正文', async () => {
@@ -701,12 +706,12 @@ test('共创对话：追问不落稿、半截话不落稿、成稿落稿并显�
   assert.equal(docEngine.getProject(project.id).sections[0].content, '', '追问不能落稿');
 
   stubModel(() => '好的。');
-  result = await docEngine.sectionChat({ projectId: project.id, idx: 1, message: '开始写' });
+  result = await docEngine.sectionChat({ projectId: project.id, idx: 1, message: '写一版' });
   assert.equal(result.type, 'rejected');
   assert.equal(docEngine.getProject(project.id).sections[0].content, '', '半截话不能覆盖正文');
 
   stubModel(() => longText(4, 600));
-  result = await docEngine.sectionChat({ projectId: project.id, idx: 1, message: '开始写' });
+  result = await docEngine.sectionChat({ projectId: project.id, idx: 1, message: '写一版' });
   assert.equal(result.type, 'draft');
   const fresh = docEngine.getProject(project.id);
   assert.equal(fresh.sections[0].status, 'done');
@@ -733,7 +738,7 @@ test('共创追问：模型用列表提问也原样保留，并解析出可点�
   assert.match(last.text, /这一节要覆盖哪类人群？/, 'AI 的原话要留在历史里，不能换成模板话');
 
   const page = (await get(`/docs?id=${project.id}&s=1`)).text;
-  const card = page.match(/<details class="outlinecard"([^>]*)>\s*<summary>💬 共创对话/);
+  const card = page.match(/<details class="outlinecard"([^>]*)>\s*<summary>共创对话/);
   assert.ok(card, '共创对话卡要在');
   assert.match(card[1], /open/, 'AI 正在等作者表态，对话卡不能折起来');
   assert.match(page, /class="dirbtn"/, '候选方向要渲染成可点按钮');
@@ -757,7 +762,7 @@ test('共创追问：模型用列表提问也原样保留，并解析出可点�
   });
   assert.equal(docEngine.getProject(project.id).sections[0].status, 'done', '点方向按钮要真的接上成稿');
   const doneCard = (await get(`/docs?id=${project.id}&s=1`)).text
-    .match(/<details class="outlinecard"([^>]*)>\s*<summary>💬 共创对话/);
+    .match(/<details class="outlinecard"([^>]*)>\s*<summary>共创对话/);
   assert.ok(!/open/.test(doneCard[1]), '成稿后对话卡可以折叠');
 });
 
@@ -765,7 +770,7 @@ test('共创收口：方向块不混进正文，落不了稿要把原因写在�
   const project = docEngine.createProject({ title: '共创收口', docType: 'report', mode: 'co', brief: '社区养老' });
 
   stubModel(() => `${longText(4, 600)}\n\n方向：\n- 补一段对比数据\n- 换一种论证顺序`);
-  const drafted = await docEngine.sectionChat({ projectId: project.id, idx: 1, message: '开始写' });
+  const drafted = await docEngine.sectionChat({ projectId: project.id, idx: 1, message: '写一版' });
   assert.equal(drafted.type, 'draft');
   const saved = docEngine.getProject(project.id).sections[0].content;
   assert.ok(!saved.includes('方向：'), '方向是给作者看的，不是正文内容');
@@ -792,7 +797,9 @@ test('共创追问接着「AI 提问」列出的清单问，不另起一套', as
   });
   await docEngine.sectionChat({ projectId: project.id, idx: 1, message: '写调研方法' });
   assert.match(seen[seen.length - 1], /样本量是怎么定的？/, '已列出的待确认问题要进提示词');
-  assert.match(seen[seen.length - 1], /方向[：:]/, '提示词要要求每轮把候选方向交回作者手上');
+  // 契约从「方向：」升级成「下一步：」（两个工作台统一），断言跟着走
+  assert.match(seen[seen.length - 1], /下一步[：:]/, '提示词要要求每轮把下一步交回作者手上');
+  assert.match(seen[seen.length - 1], /第一条是推荐项/, '要说明第一个做法是作者不表态时的默认执行项');
 });
 
 test('共创起草一次不达标会重写，并把原因写回提示词', async () => {
@@ -921,7 +928,7 @@ test('素材：页面可增删，且素材卡显示条数与字数', async () =>
   assert.match(added.location, new RegExp(`/docs\\?id=${project.id}&s=3`));
 
   const page = await get(`/docs?id=${project.id}&s=3`);
-  assert.match(page.text, /📚 素材/);
+  assert.match(page.text, /素材/);
   assert.match(page.text, /李四\(2022\)/);
   assert.match(page.text, /1 条/);
 
@@ -1308,15 +1315,15 @@ test('页面：质量工具条、评审/计划/问题卡、生成表单的评审
   docEngine.setProjectMode(project.id, 'auto');
 
   const page = await get(`/docs?id=${project.id}&s=1`);
-  assert.match(page.text, /🧐 评审本节/);
-  assert.match(page.text, /🛠 按评审意见改一次/);
-  assert.match(page.text, /🔎 AI 提问/);
-  assert.match(page.text, /📋 重出段落计划/);
-  assert.match(page.text, /✨ 全文润色/);
-  assert.match(page.text, /🧐 本节评审/);
+  assert.match(page.text, /评审本节/);
+  assert.match(page.text, /按评审意见改一次/);
+  assert.match(page.text, /AI 提问/);
+  assert.match(page.text, /重出段落计划/);
+  assert.match(page.text, /全文润色/);
+  assert.match(page.text, /本节评审/);
   assert.match(page.text, /106/, '评审分数要显示在页面上');
-  assert.match(page.text, /📋 段落计划/);
-  assert.match(page.text, /🔎 AI 想先确认的问题/);
+  assert.match(page.text, /段落计划/);
+  assert.match(page.text, /AI 想先确认的问题/);
   assert.match(page.text, /样本如何抽样？/);
   assert.match(page.text, /name="review" value="1" checked/, '全托管的评审开关默认勾选');
 });
@@ -1998,7 +2005,7 @@ test('论文要素：作者/单位/关键词/分类号/基金落库，导出排�
   assert.ok(xml.includes('国家自然科学基金 72000001'), 'Word 首页也要有基金信息');
 
   const page = await get(`/docs?id=${project.id}&s=1`);
-  assert.match(page.text, /📄 论文要素/);
+  assert.match(page.text, /论文要素/);
   assert.match(page.text, /name="keywords"/);
   assert.match(page.text, /name="refStyle"/);
 
@@ -2195,7 +2202,7 @@ test('页面：数据表卡、跑分析按钮、正文渲染三线表', async ()
   docEngine.saveSectionContent(project.id, 1, '描述性统计如下。', 'manual');
 
   const page = await get(`/docs?id=${project.id}&s=1`);
-  assert.match(page.text, /📊 数据表/);
+  assert.match(page.text, /数据表/);
   assert.match(page.text, /样本企业/);
   assert.match(page.text, /action="\/docs\/analysis"/);
   assert.match(page.text, /name="kind"/);
@@ -2418,7 +2425,7 @@ test('方法论审查：模型逐条判断落库，页面显示结论与致命�
   assert.equal(docEngine.getProject(project.id).hasMethodology, true);
 
   const page = await get(`/docs?id=${project.id}&s=1`);
-  assert.match(page.text, /🔬 方法论审查/);
+  assert.match(page.text, /方法论审查/);
   assert.match(page.text, /会被直接拒：因果表述无识别策略/);
   assert.match(page.text, /用了「提升」但没有任何识别策略/);
   assert.match(page.text, /下一步：补双重差分/);
@@ -2427,10 +2434,10 @@ test('方法论审查：模型逐条判断落库，页面显示结论与致命�
 test('页面：文献卡与方法卡，导入走路由', async () => {
   const project = docEngine.createProject({ title: '页面文献', docType: 'paper', mode: 'co' });
   const page = await get(`/docs?id=${project.id}&s=1`);
-  assert.match(page.text, /📖 文献/);
+  assert.match(page.text, /文献/);
   assert.match(page.text, /action="\/docs\/bib\/import"/);
   assert.match(page.text, /action="\/docs\/lit\/matrix"/);
-  assert.match(page.text, /🔬 方法论审查/);
+  assert.match(page.text, /方法论审查/);
   assert.match(page.text, /action="\/docs\/method"/);
 
   const imported = await post('/docs/bib/import', {
@@ -2790,7 +2797,7 @@ test('文体专项：表格插入与专项检查端到端', () => {
 test('页面：四类文档各有自己的文体专项卡', async () => {
   const bp = docEngine.createProject({ title: '页面 BP', docType: 'bp', mode: 'co' });
   const bpPage = await get(`/docs?id=${bp.id}&s=8`);
-  assert.match(bpPage.text, /🧰 文体专项/);
+  assert.match(bpPage.text, /文体专项/);
   assert.match(bpPage.text, /action="\/docs\/type\/finance"/);
   assert.match(bpPage.text, /name="variableRate"/);
 
@@ -3553,7 +3560,7 @@ test('模板：选中已蒸馏模板时目录与版式一起套用', () => {
 test('版式卡：页面上可见、可改，改完落到项目', async () => {
   const project = docEngine.createProject({ title: '版式卡', docType: 'report' });
   const page = await get(`/docs?id=${project.id}&s=1`);
-  assert.match(page.text, /🎨 版式/, '工作台要有版式卡');
+  assert.match(page.text, /版式/, '工作台要有版式卡');
   assert.match(page.text, /正文字体/, '版式要能看能改');
 
   const saved = await post('/docs/layout', {
@@ -3756,11 +3763,11 @@ test('模板沿用：页面上能看到模板卡（目录 + 写法）与重新�
   });
   const project = docEngine.createProject({ title: '页面稿', docType: 'report', templateId: saved.id });
   const page = await get(`/docs?id=${project.id}&s=1`);
-  assert.match(page.text, /📚 模板/, '要有模板卡');
+  assert.match(page.text, /模板/, '要有模板卡');
   assert.match(page.text, /页面模板/, '模板名要显示');
   assert.match(page.text, /写法要求示例文本/, '模板的写法要点要能看到');
   assert.match(page.text, /docs\/template\/reapply-outline/, '要有重新同步目录的入口');
-  assert.match(page.text, /🔒 随模板/, '版式要显示为锁定');
+  assert.match(page.text, /随模板/, '版式要显示为锁定');
 });
 
 // ---------- 质量基准：把「写得深不深」变成可测的量 ----------
@@ -4032,7 +4039,7 @@ test('页面：质量基准卡能看到论证层与缺口', async () => {
   await docEngine.reviewAndFix(fresh, 1, fresh.sections[0].content, { maxRounds: 1 });
   restoreModel();
   const page = await get(`/docs?id=${project.id}&s=1`);
-  assert.match(page.text, /📐 质量基准/, '页面上要有质量基准卡');
+  assert.match(page.text, /质量基准/, '页面上要有质量基准卡');
   assert.match(page.text, /论证层/, '要显示论证层数');
   assert.match(page.text, /每千字依据/, '要显示依据密度');
 });
@@ -4360,7 +4367,7 @@ test('上下文：用量落库并在页面上可见（否则能力是隐形的�
   assert.ok(ctx.budget && ctx.budget.evidence > 0, '预算要记下来');
 
   const page = await get(`/docs?id=${project.id}&s=1`);
-  assert.match(page.text, /🧠 本节上下文/, '页面上要能看到本节读了什么');
+  assert.match(page.text, /本节上下文/, '页面上要能看到本节读了什么');
   assert.match(page.text, /注入 \d/, '要显示注入字数');
 });
 
@@ -4463,7 +4470,388 @@ test('版本历史：覆盖保存留旧版，可恢复到任一版且恢复本�
   docEngine.saveSectionContent(project.id, 1, '第二版正文。', 'manual');
   assert.equal(docEngine.listSectionVersions(project.id, 1).length, before);
 
-  // 删除项目时版本一并清理
+  // 彻底删除项目时版本一并清理（软删除阶段版本仍保留，可恢复）
+  const versionsBefore = docEngine.listSectionVersions(project.id, 1).length;
+  assert.ok(versionsBefore > 0, '删除前应有版本历史');
   docEngine.deleteProject(project.id);
+  assert.equal(docEngine.listSectionVersions(project.id, 1).length, versionsBefore, '软删除不删版本历史');
+  docEngine.purgeProject(project.id);
   assert.equal(docEngine.listSectionVersions(project.id, 1).length, 0);
+});
+
+test('共创对话也注入勾选的技能（跨工作台的不注入）', async () => {
+  // 以前 sectionChat 完全不读技能：路由 setProjectSkills 存了、表单也提交了 skillIdsJson，
+  // 但共创提示词里没有任何【叠加技能】——作者在对话框上勾了等于白勾。
+  const skill = mis.createSkill({
+    name: '对话叠加技能', description: 'x', promptTemplate: '先给结论再给证据。',
+    kind: 'method', domain: 'doc',
+  });
+  const novelSkill = mis.createSkill({
+    name: '对话小说技能', description: 'x', promptTemplate: '多用短句，少形容词。',
+    kind: 'method', domain: 'novel',
+  });
+  const project = docEngine.createProject({
+    title: '对话技能注入', docType: 'report', mode: 'co', skillIds: [skill.id, novelSkill.id],
+  });
+
+  const seen = [];
+  stubModel((options) => {
+    seen.push(options.messages.map((message) => String(message.content || '')).join('\n'));
+    return '还缺一组数据。\n\n下一步：补数据后开写\n- 先补一条行业数据';
+  });
+  await docEngine.sectionChat({ projectId: project.id, idx: 1, message: '开始吧' });
+
+  const prompt = seen[seen.length - 1];
+  assert.match(prompt, /【叠加技能：对话叠加技能】/, '共创对话要注入勾选的技能');
+  assert.match(prompt, /先给结论再给证据/);
+  assert.doesNotMatch(prompt, /对话小说技能/, '小说技能不得注入文档对话');
+});
+
+test('项目页一步一屏：顶部有进度，材料与检查默认折叠', () => {
+  const project = docEngine.createProject({ title: '一步一屏', docType: 'paper', mode: 'co' });
+  docEngine.saveSectionContent(project.id, 1, '正文内容。'.repeat(80), 'manual');
+  const html = docsPage.renderProjectPage(project.id, { csrf: 't' });
+
+  assert.match(html, /class="stepbar"/, '要有步骤条');
+  // 有正文、没评审 → 当前是第 3 步
+  assert.match(html, /stepbar__item is-now"><b>3<\/b>检查与评审/);
+
+  // 材料与检查都折起来：一进来不该是 6~9 张卡片平铺
+  const prep = html.match(/<details class="outlinecard prepcard"[^>]*>/);
+  assert.ok(prep, '要有「准备材料与设置」');
+  assert.ok(!/open/.test(prep[0]), '准备材料默认折叠');
+  const check = html.match(/<details class="outlinecard checkcard"[^>]*>/);
+  assert.ok(check, '要有「本节检查」');
+  assert.ok(!/open/.test(check[0]), '本节检查默认折叠');
+  assert.match(html, /本节检查 <span class="work__meta">体检 \/ 评审团/);
+});
+
+test('共创第一步：先出方案、不写正文，方案卡上给「按这个方案写」', async () => {
+  const project = docEngine.createProject({ title: '方案先行', docType: 'report', mode: 'co', brief: '说清现状' });
+  stubModel(() => JSON.stringify({
+    targetChars: 1200,
+    questions: ['今年的增速是多少？'],
+    paragraphs: [
+      { goal: '交代现状', claim: '行业增速已连续两年低于 5%', chars: 300, materials: ['M1'], evidence: 'M1 的 4.2%' },
+      { goal: '给依据', claim: '增速下滑主要来自出口端', chars: 300, materials: ['M2'], evidence: 'M2 的出口下降 11%' },
+    ],
+    figures: [],
+  }));
+  const result = await docEngine.planSectionForChat({ projectId: project.id, idx: 1 });
+
+  assert.equal(result.type, 'plan');
+  assert.match(result.text, /本节按 2 段写/);
+  assert.match(result.text, /行业增速已连续两年低于 5%/);
+  assert.match(result.text, /会引用的素材：M1、M2/);
+  assert.match(result.text, /本节还没有素材/, '没素材要说明方案是按要点推的，补完可重出');
+
+  // 关键：只出方案，不动正文
+  const fresh = docEngine.getProject(project.id);
+  assert.equal(fresh.sections[0].content, '', '出方案这一轮不能写正文');
+
+  // 方案作为一条对话消息留下，页面上渲染成卡片
+  const last = fresh.sections[0].chat[fresh.sections[0].chat.length - 1];
+  assert.equal(last.kind, 'plan');
+  assert.equal(last.plan.paragraphs.length, 2);
+
+  const html = docsPage.renderProjectPage(project.id, { csrf: 't' });
+  assert.match(html, /写作方案/);
+  assert.match(html, /还没动笔 · 你点头再写/);
+  assert.match(html, />按这个方案写</, '按钮文案不再带图标前缀');
+  assert.match(html, /action="\/docs\/section\/draft"/, '按方案写要真的触发起草');
+});
+
+test('文档输入条里有评审入口，直达本节', () => {
+  const project = docEngine.createProject({ title: '评审入口', docType: 'report', mode: 'co' });
+  docEngine.saveSectionContent(project.id, 1, '正文内容。'.repeat(60), 'manual');
+  const html = docsPage.renderProjectPage(project.id, { csrf: 't' });
+  assert.match(html, /评审/, '输入条要有评审入口');
+  assert.ok(html.includes(`/review?workbench=doc&workId=${project.id}&sectionIdx=1`),
+    '入口要带上当前项目和本节，点进去直接是这一节');
+});
+
+test('文档工作台标题旁有「小说工作台」胶囊，点一下回去', () => {
+  const html = docsPage.renderDocsPage({ csrf: 't', id: '', s: 0 });
+  const pill = html.match(/<a class="rail__switch"[^>]*>/);
+  assert.ok(pill, '缺少切回小说工作台的入口');
+  assert.match(pill[0], /href="\/"/, '要指回小说工作台首页');
+  assert.match(html, /小说工作台/);
+});
+
+test('新建文档页的工具条里也有评审入口', () => {
+  // 新建页还没有小节，入口指向评审台首页（不带 workId）
+  const html = docsPage.renderDocsPage({ csrf: 't', id: '', s: 0 });
+  assert.match(html, /评审/, '新建页工具条要有评审入口');
+  assert.match(html, /href="\/review\?workbench=doc"/);
+});
+
+test('文档侧：说「开始写」先出方案，不直接落稿', async () => {
+  const project = docEngine.createProject({ title: '开始写先出方案', docType: 'report', mode: 'co' });
+  stubModel(() => JSON.stringify({
+    targetChars: 1000,
+    questions: ['增速是多少？'],
+    paragraphs: [{ goal: '交代现状', claim: '增速连续两年低于 5%', chars: 300, materials: [], evidence: '统计口径' }],
+    figures: [],
+  }));
+  const result = await docEngine.sectionChat({ projectId: project.id, idx: 1, message: '开始写' });
+  assert.equal(result.type, 'plan', '「开始写」应该先给方案');
+  const fresh = docEngine.getProject(project.id);
+  assert.equal(fresh.sections[0].content, '', '这一轮不能落稿');
+  assert.equal(fresh.sections[0].chat[fresh.sections[0].chat.length - 1].kind, 'plan');
+});
+
+test('下一步引导：方案 → 评审 → 下一节，每步都给出该做什么', () => {
+  const project = docEngine.createProject({ title: '下一步引导', docType: 'report', mode: 'co' });
+
+  // 没正文、没素材：先问要不要数据/文献/图表
+  let html = docsPage.renderProjectPage(project.id, { csrf: 't' });
+  assert.match(html, /class="nextstepbar"/, '要有下一步条');
+  assert.match(html, /这一节需要实验数据、参考文献或数据图表吗/, '动笔前要先问材料');
+  assert.match(html, /去准备材料/);
+  assert.match(html, /跳过，先出方案/);
+
+  // 补一条素材后：进入「先出方案」
+  docEngine.addMaterial({ projectId: project.id, title: '行业年报', kind: 'data', content: '内容'.repeat(40) });
+  html = docsPage.renderProjectPage(project.id, { csrf: 't' });
+  assert.match(html, /先让 AI 说清这一节怎么写/);
+  assert.match(html, /action="\/docs\/section\/plan"/);
+
+  // 有正文、没评审：先评一遍
+  docEngine.saveSectionContent(project.id, 1, '正文内容。'.repeat(60), 'manual');
+  html = docsPage.renderProjectPage(project.id, { csrf: 't' });
+  assert.match(html, /先评一遍/);
+  assert.match(html, /评审本节/);
+
+  // 已评审：定稿并推进下一节
+  db.run(`UPDATE doc_sections SET review_json=? WHERE project_id=? AND idx=1`,
+    JSON.stringify({ total: 80 }), project.id);
+  html = docsPage.renderProjectPage(project.id, { csrf: 't' });
+  assert.match(html, /定稿，然后推进下一节/);
+  assert.match(html, /s=2">写下一节/, '要能直接跳到下一节');
+});
+
+test('左栏每个文档卡片上都能直接删除', async () => {
+  const project = docEngine.createProject({ title: '待删项目', docType: 'report', mode: 'co' });
+  const html = docsPage.renderDocsPage({ csrf: TOKEN, id: '', s: 0 });
+  assert.match(html, /class="pcard__del"/, '卡片上要有删除表单');
+  assert.ok(html.includes(`name="projectId" value="${project.id}"`), '删除表单要带项目 id');
+  assert.match(html, /回收站/, '要说明删除只是进回收站、可恢复');
+
+  // 走真实路由删掉（软删除，进回收站）
+  const res = await post('/docs/delete', { csrf: TOKEN, projectId: project.id });
+  assert.equal(res.status, 303);
+  assert.equal(docEngine.getProject(project.id), null, '项目应被删除');
+  assert.ok(docEngine.listTrashProjects().some((item) => item.id === project.id), '删除的文档应出现在回收站');
+});
+
+test('项目标题含单引号时，删除确认框仍然可用（不能把标题拼进内联 JS）', () => {
+  // escapeHtml 把 ' 转成 &#39;，但浏览器会先做 HTML 解码再编译内联 JS——
+  // 拼进 confirm('...') 就成了 O'Brien，语法错误，handler 失效，点一下直接删。
+  docEngine.createProject({ title: "O'Brien 的 'quoted' 项目", docType: 'report', mode: 'co' });
+  const html = docsPage.renderDocsPage({ csrf: TOKEN, id: '', s: 0 });
+  const form = html.match(/<form method="post" action="\/docs\/delete" class="pcard__del"[\s\S]*?>/);
+  assert.ok(form, '要有删除表单');
+  assert.match(form[0], /data-confirm="/, '确认文案要放在 data 属性里');
+  assert.match(form[0], /confirm\(this\.dataset\.confirm\)/, '内联 JS 不能包含标题');
+  assert.ok(!/confirm\('[^']*O/.test(form[0]), '标题不得拼进内联 JS');
+});
+
+// ---------- 改方案：改完必须真的改，不能只在聊天里说 ----------
+
+test('改方案：方案已出、正文未落时，说「第二段换成成本分析」会重出方案并落库', async () => {
+  const project = docEngine.createProject({ title: '改方案生效', docType: 'report', mode: 'co', brief: '说清现状' });
+  const prompts = [];
+  // 第一次出方案：两段
+  stubModel(() => JSON.stringify({
+    targetChars: 1000,
+    questions: [],
+    paragraphs: [
+      { goal: '交代现状', claim: '行业增速连续两年低于 5%', chars: 300, materials: [], evidence: '口径' },
+      { goal: '给依据', claim: '出口端下滑是主因', chars: 300, materials: [], evidence: '出口降 11%' },
+    ],
+    figures: [],
+  }));
+  const first = await docEngine.planSectionForChat({ projectId: project.id, idx: 1 });
+  assert.equal(first.type, 'plan');
+  assert.equal(docEngine.getProject(project.id).sections[0].plan.paragraphs.length, 2);
+
+  // 作者改方案：模型这次给三段，并且提示词里必须带上「作者对方案的修改要求」
+  llm.chatCompletion = async function* (options) {
+    prompts.push(options.messages.map((m) => String(m.content || '')).join('\n'));
+    yield { type: 'delta', text: JSON.stringify({
+      targetChars: 1200,
+      questions: [],
+      paragraphs: [
+        { goal: '交代现状', claim: '行业增速连续两年低于 5%', chars: 300, materials: [], evidence: '口径' },
+        { goal: '拆成本', claim: '成本端压缩是唯一缓冲', chars: 300, materials: [], evidence: '人力占比' },
+        { goal: '给依据', claim: '出口端下滑是主因', chars: 300, materials: [], evidence: '出口降 11%' },
+      ],
+      figures: [],
+    }) };
+    yield { type: 'meta', usage: { prompt_tokens: 1, completion_tokens: 1 }, finishReason: 'stop' };
+  };
+  const revised = await docEngine.sectionChat({ projectId: project.id, idx: 1, message: '第二段换成成本分析' });
+
+  assert.equal(revised.type, 'plan', '改方案要走方案分支，不能当普通聊天');
+  assert.match(prompts[0], /作者对方案的修改要求/, '修改意见必须进提示词');
+  assert.match(prompts[0], /第二段换成成本分析/);
+  const fresh = docEngine.getProject(project.id);
+  assert.equal(fresh.sections[0].plan.paragraphs.length, 3, 'plan_json 必须被新版覆盖');
+  assert.equal(fresh.sections[0].content, '', '改方案不能顺手写正文');
+  const last = fresh.sections[0].chat[fresh.sections[0].chat.length - 1];
+  assert.equal(last.kind, 'plan');
+  assert.match(last.text, /已按你的意见调整/);
+  restoreModel();
+});
+
+test('补信息不是改方案：方案阶段回答数据时不该重出方案', async () => {
+  const project = docEngine.createProject({ title: '补信息', docType: 'report', mode: 'co' });
+  stubModel(() => JSON.stringify({
+    targetChars: 800, questions: [], figures: [],
+    paragraphs: [{ goal: '交代现状', claim: '增速低于 5%', chars: 300, materials: [], evidence: '口径' }],
+  }));
+  await docEngine.planSectionForChat({ projectId: project.id, idx: 1 });
+
+  stubModel(() => '收到，我把 4.2% 记下来了。\n下一步：确认出口数据\n- 直接按现有素材写\n- 先补出口数据再写');
+  const result = await docEngine.sectionChat({ projectId: project.id, idx: 1, message: '今年的增速是 4.2%' });
+  assert.notEqual(result.type, 'plan', '补数据不该触发重出方案');
+  restoreModel();
+});
+
+test('导出 Word：表格超过 200 行时留一行说明，不静默截断', () => {
+  // 静默截断最危险：读者会以为数据就这么多，而正文、页面、md 导出都是全量。
+  const { parseZip } = require('../lib/zip');
+  const project = docEngine.createProject({ title: '表格截断', docType: 'report', mode: 'co' });
+  const rows = ['| 序号 | 数值 |', '| --- | --- |'];
+  for (let i = 1; i <= 250; i += 1) rows.push(`| ${i} | ${i * 3} |`);
+  docEngine.saveSectionContent(project.id, 1, `说明。\n\n${rows.join('\n')}`, 'manual');
+  const docx = docEngine.assembleDocx(project.id);
+  const xml = parseZip(docx.buffer).find((item) => item.name === 'word/document.xml').data.toString('utf8');
+  assert.match(xml, /本表共 251 行/, '要说明真实行数');
+  assert.match(xml, /导出上限 200 行/, '要说明上限');
+});
+
+// 共创模式点「续写下一节」以前绕过方案直接成稿：作者拿到的是一整节写完的正文，
+// 连方案都没见过，想改结构只能推翻重写——和「先报方案」的约定正好相反。
+test('共创：续写下一节先出方案，不直接成稿', async () => {
+  const project = docEngine.createProject({ title: '续写先出方案', docType: 'report', mode: 'co' });
+  stubModel(() => JSON.stringify({
+    targetChars: 900,
+    questions: ['口径是什么？'],
+    paragraphs: [{ goal: '给出判断', claim: '增速低于预期', chars: 450, materials: [], evidence: '统计口径' }],
+    figures: [],
+  }));
+  const result = await docEngine.continueNextSection(project.id);
+  assert.equal(result.type, 'plan', '共创续写要先出方案');
+  assert.equal(result.planned, false, '这一轮不该落稿');
+  const fresh = docEngine.getProject(project.id);
+  assert.equal(String(fresh.sections[0].content || '').trim(), '', '不能直接写正文');
+  assert.ok(fresh.sections[0].plan && fresh.sections[0].plan.paragraphs.length, '方案要落库');
+});
+
+// 已经有方案、作者点了「按这个方案写」：这时候续写才该直接落稿，
+// 否则每次续写都要重新出一遍方案，作者被迫反复点头。
+test('共创：已有方案时续写直接落稿', async () => {
+  const project = docEngine.createProject({ title: '续写按方案落稿', docType: 'report', mode: 'co' });
+  stubModel((options) => {
+    const sys = String(options.messages[0].content || '');
+    if (/段落计划|只输出 JSON/.test(sys)) {
+      return JSON.stringify({
+        targetChars: 900, questions: [],
+        paragraphs: [{ goal: '给出判断', claim: '增速低于预期', chars: 450, materials: [], evidence: '统计口径' }],
+        figures: [],
+      });
+    }
+    return '本节正文内容。'.repeat(200);
+  });
+  await docEngine.continueNextSection(project.id);           // 第一次：出方案
+  const second = await docEngine.continueNextSection(project.id); // 第二次：直接写
+  assert.equal(second.planned, true, '已有方案时要直接落稿');
+  const fresh = docEngine.getProject(project.id);
+  assert.ok(String(fresh.sections[0].content || '').length > 100, '正文要真的写出来');
+});
+
+// 「直接写」的语义就是不要方案。以前这句被拦下来重出一份方案卡，
+// 作者说「直接写」收到一张方案卡，只能再点一次「按这个方案写」，等于白说一句。
+test('文档侧：说「直接写」不再被拦成出方案', async () => {
+  const project = docEngine.createProject({ title: '直接写不拦', docType: 'report', mode: 'co' });
+  stubModel(() => '本节正文内容。'.repeat(200));
+  const result = await docEngine.sectionChat({ projectId: project.id, idx: 1, message: '直接写' });
+  assert.equal(result.type, 'draft', '「直接写」应该直接落稿');
+  const fresh = docEngine.getProject(project.id);
+  assert.ok(String(fresh.sections[0].content || '').length > 100);
+  // 落完稿要在对话里留记录，否则作者发的那句话像凭空被吞了
+  const chat = fresh.sections[0].chat || [];
+  assert.equal(chat.filter((m) => m.role === 'user').length, 1, '用户那句要落进对话');
+  assert.ok(chat[chat.length - 1].options.length > 0, '落稿后要给下一步');
+});
+
+// 看过方案再说「开始写」= 确认这一份，不该又出一张新方案卡。
+test('文档侧：已有方案时「开始写」直接落稿，不重出方案', async () => {
+  const project = docEngine.createProject({ title: '确认方案落稿', docType: 'report', mode: 'co' });
+  stubModel((options) => {
+    const sys = String(options.messages[0].content || '');
+    if (/段落计划|只输出 JSON/.test(sys)) {
+      return JSON.stringify({
+        targetChars: 900, questions: [],
+        paragraphs: [{ goal: '给出判断', claim: '增速低于预期', chars: 450, materials: [], evidence: '统计口径' }],
+        figures: [],
+      });
+    }
+    return '本节正文内容。'.repeat(200);
+  });
+  await docEngine.sectionChat({ projectId: project.id, idx: 1, message: '开始写' }); // 出方案
+  const before = (docEngine.getProject(project.id).sections[0].chat || []).filter((m) => m.kind === 'plan').length;
+  const result = await docEngine.sectionChat({ projectId: project.id, idx: 1, message: '开始写' }); // 确认
+  const after = (docEngine.getProject(project.id).sections[0].chat || []).filter((m) => m.kind === 'plan').length;
+  assert.equal(result.type, 'draft', '确认后要直接落稿');
+  assert.equal(after, before, '不该再出一张新方案卡');
+});
+
+// 成稿这一档以前没有下一步兜底（条件写的是 kind !== 'draft'）：
+// 正文落进编辑器，对话里却停在「写完了」，作者以为流程结束。
+test('文档侧：成稿后对话里必须有下一步', async () => {
+  const project = docEngine.createProject({ title: '成稿有下一步', docType: 'report', mode: 'co' });
+  // 模型只给正文、不给「下一步」清单——最容易出现断链的形态
+  stubModel(() => '这是一段完整的正文内容，没有下一步清单。'.repeat(80));
+  const result = await docEngine.sectionChat({ projectId: project.id, idx: 1, message: '直接写' });
+  assert.equal(result.type, 'draft');
+  assert.ok(Array.isArray(result.options) && result.options.length > 0, '成稿也要给下一步');
+  const chat = docEngine.getProject(project.id).sections[0].chat || [];
+  const last = chat[chat.length - 1];
+  assert.ok(Array.isArray(last.options) && last.options.length > 0, '落库的这一步也要带 nextOptions');
+});
+
+// 全托管收尾：跑完必须说清「接下来干什么」，按真实结局分流。
+test('全托管收尾：按结果给出下一步，而不是只报数字', () => {
+  const project = docEngine.createProject({ title: '托管收尾', docType: 'report', mode: 'auto' });
+  // 「全部写完」要看真实内容，所以先把每一节都填上正文。
+  // 不填的话引擎看到的是「还有小节没写」，给的分支是续跑，测不到收尾那一档。
+  for (const section of docEngine.getProject(project.id).sections) {
+    docEngine.saveSectionContent(project.id, section.idx, '这一节已经写完了。'.repeat(60), 'manual');
+  }
+  // 全部写完 → 推润色/导出
+  const full = docEngine.batchNextSteps({
+    projectId: project.id,
+    created: [1, 2], skipped: [], quarantined: [], stopReason: '',
+    audit: { issues: [] },
+  });
+  assert.ok(Array.isArray(full) && full.length >= 2, '要有下一步');
+  assert.ok(full.some((s) => /导出|润色/.test(s.label)), '写完了该推导出或润色');
+
+  // 有节失败 → 先修失败的那几节，而不是继续往下写
+  const failed = docEngine.batchNextSteps({
+    projectId: project.id,
+    created: [1], skipped: [], quarantined: [{ idx: 2, message: 'x' }], stopReason: '',
+    audit: null,
+  });
+  assert.ok(failed.some((s) => /失败|重跑/.test(s.label)), '有失败要先处理失败');
+
+  // 停机 → 续跑（钱花了活没干完，最不该让作者重头点一遍）
+  const stopped = docEngine.batchNextSteps({
+    projectId: project.id,
+    created: [1], skipped: [], quarantined: [], stopReason: '预算用完',
+    audit: null,
+  });
+  assert.ok(stopped.some((s) => /续跑/.test(s.label)), '停机要给续跑');
 });

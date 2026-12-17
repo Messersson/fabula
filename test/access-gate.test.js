@@ -66,3 +66,25 @@ test('登录页带失败提示且不反射外部输入', () => {
   // 页面没有任何动态插值：不存在把 query 原样回显导致 XSS 的路径。
   assert.ok(!html.includes('<script src='));
 });
+
+test('容器部署：显式信任内网来源时，网桥地址不再要求口令', () => {
+  // Docker 端口发布后，容器看到的来源是 172.x 网桥地址而不是回环——
+  // 主界面靠 Cookie 能进，但新开一个页面（评审团）会重新弹口令。
+  const token = 'tok';
+  const bridge = req({ remote: '172.18.0.1' });
+  assert.equal(gate.accessAllowed({ req: bridge, token }), false, '默认不信任网桥来源');
+  assert.equal(gate.accessAllowed({ req: bridge, token, trustPrivate: true }), true,
+    'FABULA_TRUST_PRIVATE=1 时网桥来源等价于本机');
+
+  // 公网来源即使开了开关也必须带口令
+  const wan = req({ remote: '8.8.8.8' });
+  assert.equal(gate.accessAllowed({ req: wan, token, trustPrivate: true }), false);
+
+  // 地址分类
+  for (const address of ['172.17.0.1', '172.31.255.1', '10.1.2.3', '192.168.1.5', '127.0.0.1', '::1']) {
+    assert.equal(gate.isPrivateAddress(address), true, `${address} 应视为内网`);
+  }
+  for (const address of ['8.8.8.8', '172.32.0.1', '11.0.0.1', '']) {
+    assert.equal(gate.isPrivateAddress(address), false, `${address} 不应视为内网`);
+  }
+});

@@ -9,8 +9,11 @@ const mis = require('../lib/handlers-misc');
 
 llm.activeChannel = () => ({ baseUrl: 'http://stub', key: 'k', model: 'stub' });
 llm.chatCompletion = async function* (options) {
-  const sys = options.messages[0].content;
-  const n = (sys.match(/第 (\d+) 节/) || [])[1] || '1';
+  // 「第 N 节」现在在 user 消息里（提示词重构时从 system 挪过去了），
+  // 只读 messages[0] 永远匹配不到，脚本会一直用兜底正文、结构断言全挂。
+  const all = options.messages.map((m) => String(m.content || '')).join('\n');
+  const hit = all.match(/【本节】第 (\d+) 节/) || all.match(/第 (\d+) 节/);
+  const n = hit ? hit[1] : '1';
   const bodies = {
     '5': [
       '### 5.1 回收期分析',
@@ -40,7 +43,12 @@ llm.chatCompletion = async function* (options) {
       '组织能力起调节作用[M1]；补贴覆盖比例【待补：数据来源】。',
     ].join('\n'),
   };
-  yield { type: 'delta', text: bodies[n] || ('第 ' + n + ' 节正文：本节围绕论题展开论证[M1]，结合前文数据推进分析，保持术语一致并给出可核验的判断。'.repeat(6)) };
+  // 篇幅必须过门禁：这个脚本验的是「组装/引用/导出」，但 draftSection 会先卡篇幅下限
+  // （论文模板 1600 字）。原来桩只给 285 字，脚本从某次调高下限起就跑不通了，
+  // 自检长期静默失效——补一段中性论证把它顶过门槛。
+  const base = bodies[n] || ('第 ' + n + ' 节正文：本节围绕论题展开论证[M1]，结合前文数据推进分析，保持术语一致并给出可核验的判断。'.repeat(6));
+  const filler = Array.from({ length: 40 }, (_, i) => `补充论证 ${i + 1}：样本企业在该环节的投入与产出随流程成熟度提升而改善[M1]，分组差异在统计上显著，且与回收期缩短方向一致。`).join('\n\n');
+  yield { type: 'delta', text: base + '\n\n' + filler };
   yield { type: 'meta', usage: { prompt_tokens: 100, completion_tokens: 200 }, finishReason: 'stop' };
 };
 
