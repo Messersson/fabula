@@ -17,6 +17,9 @@ services:
     environment:
       - BIND=0.0.0.0
       - PORT=17381
+      - FABULA_CONTAINER=1
+      - FABULA_UPDATE_ENABLED=${FABULA_UPDATE_ENABLED:-1}
+      - FABULA_UPDATE_RESTART=${FABULA_UPDATE_RESTART:-exit}
       - FABULA_DB_PATH=/app/runtime/writerx.db
       # SQLite 日志用回滚模式：运行库虽在 Docker 卷内，稳妥优先
       - FABULA_SQLITE_JOURNAL=DELETE

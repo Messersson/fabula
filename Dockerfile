@@ -4,16 +4,15 @@ FROM node:22-alpine
 
 WORKDIR /app
 
-# 只复制运行所需源码，绝不把 config.json、data/ 或书稿打进镜像。
-# resources/ 是代码资产（种子库、默认提示词、书源、敏感词），必须随镜像走。
-COPY package.json server.js docker-entrypoint.sh /app/
-COPY lib /app/lib
-COPY web /app/web
-COPY resources /app/resources
-COPY scripts/seed-doc-skills.cjs /app/scripts/seed-doc-skills.cjs
+# 安装 git（容器内一键在线拉取更新需要）并配置安全目录
+RUN apk add --no-cache git \
+ && git config --system --add safe.directory /app
+
+# 复制全部受 Git 跟踪的源码与 .git（data/、config.json 等由 .dockerignore 排除）
+COPY . /app/
 RUN chmod +x /app/docker-entrypoint.sh \
  && mkdir -p /app/runtime /app/data \
- && chown -R node:node /app/runtime /app/data
+ && chown -R node:node /app
 
 # 运行时目录与端口
 ENV NODE_ENV=production \
