@@ -364,6 +364,42 @@ async function handleStatusResume(req, res) {
   res.end();
 }
 
+async function handleStatusCancel(req, res) {
+  let form;
+  try { form = await statusPage.readForm(req); }
+  catch (error) { res.writeHead(413); res.end('too large'); return; }
+  if (String(form.get('csrf') || '') !== IPC_TOKEN) { res.writeHead(403); res.end('bad csrf'); return; }
+  const runId = String(form.get('runId') || '');
+  const orchestrator = require('./lib/longform-orchestrator');
+  const run = runId ? orchestrator.getRun(runId) : null;
+  if (!run || !statusPage.CANCELLABLE.has(run.status)) {
+    resumeOutcomes.set(runId || 'cancel', { at: Date.now(), ok: false, message: '该任务不在运行中，无需停止' });
+    res.writeHead(303, { Location: '/status' });
+    res.end();
+    return;
+  }
+  if (run.mode === 'doc') {
+    const result = require('./lib/doc-engine').cancelDocRun({ runId, projectId: run.bookId });
+    resumeOutcomes.set(runId, {
+      at: Date.now(),
+      ok: true,
+      message: result.inProcess ? '已请求停止：当前小节完成后停下，已完成小节会保留' : '文档任务已取消，已完成小节会保留',
+    });
+  } else {
+    require('./lib/novel-generate').cancelBatch({ bookId: run.bookId });
+    if (!statusPage.isRunning(runId)) {
+      orchestrator.cancelRun(runId, '已在任务状态页手动停止');
+    }
+    resumeOutcomes.set(runId, {
+      at: Date.now(),
+      ok: true,
+      message: '已请求停止：当前章节完成后停下，已提交章节会保留',
+    });
+  }
+  res.writeHead(303, { Location: '/status' });
+  res.end();
+}
+
 const STARTED_AT = Date.now();
 const server = http.createServer((req, res) => {
   const u = new URL(req.url, 'http://localhost');
@@ -451,6 +487,13 @@ const server = http.createServer((req, res) => {
     });
     return;
   }
+  if (req.method === 'POST' && u.pathname === '/status/cancel') {
+    handleStatusCancel(req, res).catch((error) => {
+      if (!res.writableEnded) { res.writeHead(500); res.end('cancel failed'); }
+      console.log('[status] cancel ERR', error && error.message);
+    });
+    return;
+  }
   // 文档工作台与技能广场：服务端直渲染的平行页面，与官方小说前端互不影响。
   if (u.pathname === '/docs' || u.pathname.startsWith('/docs/')) {
     // 「导入已有稿件」是独立页面（表单较大），优先由它自己处理。
@@ -502,6 +545,28 @@ const server = http.createServer((req, res) => {
       });
     return;
   }
+  // 模型网关、联网搜索与费用账本
+  if (u.pathname === '/gateway' || u.pathname.startsWith('/gateway/')) {
+    const gatewayPage = require('./lib/gateway-page');
+    gatewayPage.handleGateway(req, res, u.pathname, IPC_TOKEN)
+      .then((handled) => { if (!handled && !res.writableEnded) serveStatic(req, res, u.pathname); })
+      .catch((error) => {
+        console.log('[gateway] ERR', error && error.message);
+        if (!res.writableEnded) { res.writeHead(500); res.end('gateway error'); }
+      });
+    return;
+  }
+  // 故事圣经 / 长篇记忆看板 + 小说 Word/EPUB 导出
+  if (u.pathname === '/bible' || u.pathname.startsWith('/bible/')) {
+    const biblePage = require('./lib/bible-page');
+    biblePage.handleBible(req, res, u.pathname, IPC_TOKEN)
+      .then((handled) => { if (!handled && !res.writableEnded) serveStatic(req, res, u.pathname); })
+      .catch((error) => {
+        console.log('[bible] ERR', error && error.message);
+        if (!res.writableEnded) { res.writeHead(500); res.end('bible error'); }
+      });
+    return;
+  }
   // 备份与恢复：导出只有前端「导出全部数据」的入口，恢复没有任何入口。
   // 页面由服务端直渲染（web/ 无源码），恢复在重启、开库之前执行（见文件头部）。
   if (u.pathname === '/backup' || u.pathname.startsWith('/backup/')) {
@@ -541,6 +606,7 @@ function purgeBuiltin() {
 purgeBuiltin();
 
 server.listen(PORT, BIND, () => {
+  require('./lib/backup').startAutoBackupScheduler();
   const cfg = require('./lib/llm').activeChannel();
   const shownUrl = PUBLIC_URL || `http://${/^0\.0\.0\.0$/.test(BIND) ? '127.0.0.1' : BIND}:${PORT}`;
   console.log('┌──────────────────────────────────────────────────┐');
