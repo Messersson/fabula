@@ -410,3 +410,13 @@ test('JSON 接口：/update/version 与 /update/check 返回结构化字段，/u
     assert.equal(lockRes.status, 409);
   });
 });
+
+test('Docker/非 Git 目录：缺 .git 时从 package.json 兜底读取当前版本号', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fabula-docker-ver-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  write(dir, 'package.json', JSON.stringify({ name: 'fabula-offline', version: '1.2.5' }));
+  const ver = await engine.getCurrentVersion({ cwd: dir });
+  assert.equal(ver.git, false);
+  assert.equal(ver.ok, true);
+  assert.equal(ver.version, 'v1.2.5');
+});

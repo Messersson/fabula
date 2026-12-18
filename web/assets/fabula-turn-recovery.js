@@ -2,7 +2,24 @@ import { u as useStore } from '/assets/index-CS9FKb-w.js';
 
 (() => {
   const BAR_ID = '__wx_turn_recovery';
+  const AUTO_KEY = 'wx_auto_retry';
+  const autoTried = new Set();
   let busy = false;
+
+  function autoRetryOn() {
+    try { return localStorage.getItem(AUTO_KEY) === '1'; } catch (e) { return false; }
+  }
+
+  // 自动重试：只对「刚刚发生的流式报错」触发，每条用户消息最多一次，避免循环。
+  function maybeAutoRetry(hit) {
+    if (!autoRetryOn() || busy || !hit || !hit.errMsg || !hit.errMsg.streamError) return;
+    const key = String(hit.userMsg && hit.userMsg.id || '');
+    if (!key || autoTried.has(key)) return;
+    const code = String(hit.errMsg.streamError.code || '');
+    if (code === 'CANCELLED') return;
+    autoTried.add(key);
+    window.setTimeout(() => { handleRetry(); }, 1500);
+  }
 
   function ensureCss() {
     if (document.getElementById('__wx_turn_recovery_css')) return;
@@ -160,10 +177,16 @@ import { u as useStore } from '/assets/index-CS9FKb-w.js';
       bar.innerHTML = `
         <span>⚠️ 当前轮次未完成（网络错误或连接中断），可重试本轮或撤回重新选择</span>
         <span class="__wx_tr_btns">
+          <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px;cursor:pointer"><input type="checkbox" data-act="auto"> 失败后自动重试一次</label>
           <button type="button" class="__wx_tr_pri" data-act="retry">🔄 重试本轮</button>
           <button type="button" data-act="undo">↩️ 撤回重选</button>
         </span>
       `;
+      const autoBox = bar.querySelector('[data-act="auto"]');
+      autoBox.checked = autoRetryOn();
+      autoBox.onchange = () => {
+        try { localStorage.setItem(AUTO_KEY, autoBox.checked ? '1' : '0'); } catch (e) { /* 可忽略：隐私模式下无法写 localStorage */ }
+      };
       bar.querySelector('[data-act="retry"]').onclick = handleRetry;
       bar.querySelector('[data-act="undo"]').onclick = handleUndoToPrev;
       scroll.appendChild(bar);
@@ -172,6 +195,7 @@ import { u as useStore } from '/assets/index-CS9FKb-w.js';
       scroll.appendChild(bar);
     }
     bar.querySelectorAll('button').forEach((b) => { b.disabled = busy; });
+    maybeAutoRetry(hit);
   }
 
   useStore.subscribe(() => {

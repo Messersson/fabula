@@ -6,7 +6,7 @@ WORKDIR /app
 
 # 只复制运行所需源码，绝不把 config.json、data/ 或书稿打进镜像。
 # resources/ 是代码资产（种子库、默认提示词、书源、敏感词），必须随镜像走。
-COPY server.js docker-entrypoint.sh /app/
+COPY package.json server.js docker-entrypoint.sh /app/
 COPY lib /app/lib
 COPY web /app/web
 COPY resources /app/resources

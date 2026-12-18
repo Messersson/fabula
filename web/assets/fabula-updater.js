@@ -90,7 +90,14 @@
       state.version = curVer;
       if (!j || !j.git) {
         state.hasUpdate = false;
-        showPopup('检查更新', `<div>${esc((j && j.error) || '当前目录不是 Git 仓库，无法检查更新。')}</div>`);
+        if (j && j.ok && j.latest && j.latest.hasTag) {
+          const msg = j.has_update
+            ? `<div><b>发现新版本 ${esc(j.latest.version)}</b>（当前 ${esc(curVer)}）</div><div class="__wx_upd_meta">Docker 部署请在宿主机执行：<br><code>git pull && docker compose up -d --build</code></div>`
+            : `<div>已是最新版本 <b>${esc(curVer)}</b>（Docker 部署）</div>`;
+          showPopup('检查更新', msg);
+        } else {
+          showPopup('检查更新', `<div>${esc((j && j.error) || '当前目录不是 Git 仓库，无法检查更新。')}</div>`);
+        }
         return;
       }
       if (j.fetchError || j.error) {
