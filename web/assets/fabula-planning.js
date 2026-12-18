@@ -1578,6 +1578,15 @@
       <div class="fabula-plan__status" role="status"></div>
     `;
     placeSetupPanel(modal, panel);
+    ipc('get_settings', {}).then((settings) => {
+      try {
+        const list = JSON.parse(settings?.channels || '[]');
+        const ready = Array.isArray(list) && list.some((c) => c && !c.builtin && String(settings?.[`channel_key__${c.id}`] || '').trim());
+        panel.dataset.channelReady = ready ? '1' : '0';
+      } catch {
+        panel.dataset.channelReady = '';
+      }
+    }).catch(() => {});
   };
 
   const injectSetup = () => {
@@ -1694,6 +1703,13 @@
         const setupTitle = setupModal.querySelector('#nb-title, #bs-title')?.value?.trim() || '';
         const status = panel.querySelector('.fabula-plan__status');
         status.className = 'fabula-plan__status';
+        if (panel.dataset.channelReady === '0') {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          status.classList.add('is-error');
+          status.textContent = '尚未配置可用的模型渠道，请先到「设置 → 渠道管理」配置并启用后再开始共创';
+          return;
+        }
         if ((total || words || autoGenerate) && (!total || !words)) {
           event.preventDefault();
           event.stopImmediatePropagation();
@@ -1703,6 +1719,12 @@
             : '填写总章节和每章字数后再开始整理';
           return;
         }
+        const onStartFail = (ev) => {
+          const msg = ev?.reason instanceof Error ? ev.reason.message : String(ev?.reason || '');
+          if (msg) toast(`进入共创失败：${msg}`, 'error');
+        };
+        window.addEventListener('unhandledrejection', onStartFail, { once: true });
+        window.setTimeout(() => window.removeEventListener('unhandledrejection', onStartFail), 6000);
         if ((total && words) || customGenre) {
           writePendingSetup({
             totalChapters: total,

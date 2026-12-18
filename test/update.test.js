@@ -324,3 +324,89 @@ test('入口：前端胶囊、文档左栏、状态页导航都有「检查更�
   assert.ok(statusHtml.includes('href="/update"'), '任务状态页导航应有检查更新入口');
   assert.ok(statusHtml.includes('https://github.com/Messersson/fabula'));
 });
+
+// ---------- 6. Git Tag 版本号与 JSON 更新接口 ----------
+
+test('版本解析：无 tag 显示 v0.0.0-dev (<hash>)；打注解 tag 后识别 v1.2.3 → v1.2.4 与无 tag 代码更新', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fabula-ver-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const remote = path.join(root, 'remote.git');
+  const work = path.join(root, 'work');
+  const upstream = path.join(root, 'upstream');
+  fs.mkdirSync(remote, { recursive: true });
+  fs.mkdirSync(work, { recursive: true });
+  git(remote, ['init', '--bare']);
+  git(work, ['init']);
+  git(work, ['checkout', '-B', 'main']);
+  write(work, 'app.js', 'module.exports = 1;\n');
+  git(work, ['add', '.']);
+  git(work, ['commit', '-m', 'init: base']);
+  git(work, ['remote', 'add', 'origin', remote]);
+  git(work, ['push', '-u', 'origin', 'main']);
+  git(remote, ['symbolic-ref', 'HEAD', 'refs/heads/main']);
+
+  // 无 tag 时回落 v0.0.0-dev (<short hash>)
+  const noTagVer = await engine.getCurrentVersion({ cwd: work });
+  assert.equal(noTagVer.ok, true);
+  assert.equal(noTagVer.hasTag, false);
+  assert.match(noTagVer.version, /^v0\.0\.0-dev \([0-9a-f]{7}\)$/);
+
+  // 打 v1.2.3 tag
+  git(work, ['tag', '-a', 'v1.2.3', '-m', 'release v1.2.3']);
+  const v123 = await engine.getCurrentVersion({ cwd: work });
+  assert.equal(v123.hasTag, true);
+  assert.equal(v123.version, 'v1.2.3');
+
+  // 远端新增提交但不打新 tag -> code_only_update = true
+  git(root, ['clone', remote, upstream]);
+  write(upstream, 'hotfix.txt', 'fix\n');
+  git(upstream, ['add', 'hotfix.txt']);
+  git(upstream, ['commit', '-m', 'hotfix without tag']);
+  git(upstream, ['push', 'origin', 'main']);
+
+  const codeOnly = await engine.checkForUpdate({ cwd: work });
+  assert.equal(codeOnly.ok, true);
+  assert.equal(codeOnly.has_update, true);
+  assert.equal(codeOnly.behind_count, 1);
+  assert.equal(codeOnly.tag_changed, false);
+  assert.equal(codeOnly.code_only_update, true);
+  assert.equal(codeOnly.current.version, 'v1.2.3');
+
+  // 远端再打 v1.2.4 tag 并推送 -> tag_changed = true, latest.version = v1.2.4
+  git(upstream, ['tag', '-a', 'v1.2.4', '-m', 'release v1.2.4']);
+  git(upstream, ['push', 'origin', 'v1.2.4']);
+
+  const withTag = await engine.checkForUpdate({ cwd: work });
+  assert.equal(withTag.ok, true);
+  assert.equal(withTag.has_update, true);
+  assert.equal(withTag.tag_changed, true);
+  assert.equal(withTag.current.version, 'v1.2.3');
+  assert.equal(withTag.latest.version, 'v1.2.4');
+});
+
+test('JSON 接口：/update/version 与 /update/check 返回结构化字段，/update/run 并发返回 409', async () => {
+  const s = stubEngine();
+  s.engine.getCurrentVersion = async () => ({ ok: true, git: true, version: 'v1.2.3', commit: 'aaaa1111aaaa1111', commitShort: 'aaaa111', commit_date: '2026-12-18', branch: 'main', tag: 'v1.2.3', hasTag: true, error: '' });
+  s.engine.tryAcquireLock = () => false;
+  s.engine.releaseLock = () => {};
+
+  await withServer({ engine: s.engine, enabled: true }, async (base) => {
+    const vRes = await fetch(`${base}/update/version`);
+    assert.equal(vRes.status, 200);
+    const vJson = await vRes.json();
+    assert.equal(vJson.version, 'v1.2.3');
+
+    const cRes = await fetch(`${base}/update/check`);
+    assert.equal(cRes.status, 200);
+    const cJson = await cRes.json();
+    assert.equal(cJson.ok, true);
+    assert.equal(cJson.enabled, true);
+
+    const lockRes = await fetch(`${base}/update/run`, {
+      method: 'POST',
+      headers: { 'X-Fabula-Csrf': TOKEN },
+      body: '{}',
+    });
+    assert.equal(lockRes.status, 409);
+  });
+});

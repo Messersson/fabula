@@ -325,6 +325,20 @@ replica/
 - **想用官方没列出的站点做书源** → 在 `data/sources.json` 按现有格式加（搜索/目录/正文选择器），重启生效。
 - **端口被占用** → `node server.js 17382`（第二个参数改端口）；浏览器对应改访问端口。
 
+## 版本与在线更新（Git Tag 发版规范）
+
+- **版本号规则**：以 Git 注解 tag（`vMAJOR.MINOR.PATCH`）为准；无 tag 时自动显示 `v0.0.0-dev (<short hash>)`，不硬编码。
+- **发版打 tag 流程**：
+  ```bash
+  git tag -a v1.2.4 -m "release v1.2.4"
+  git push origin v1.2.4
+  ```
+- **相关接口**：
+  - `GET /update/version`：轻量读取当前部署版本（不触发 `git fetch`）。
+  - `GET /update/check`：执行 `git fetch --tags` 并返回 `current` / `latest` / `has_update` / `behind_count` / `tag_changed`。
+  - `POST /update/run`：带 CSRF 校验与并发 `409` 锁，自动拉取、语法预检、重启并在失败时回滚。
+- **服务器环境变量与凭据**：建议使用只读 deploy key 或 deploy token 拉取仓库；对外监听（`BIND=0.0.0.0`）时需设置 `FABULA_UPDATE_ENABLED=1` 与 `FABULA_ACCESS_TOKEN`，可选 `FABULA_UPDATE_ALLOW_IPS` 限制允许更新的 IP，`FABULA_UPDATE_RESTART=exit` 配合 Docker / PM2 / systemd 守护重启。
+
 ## 团队与联系
 
 - **开发团队**：节点动力

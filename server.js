@@ -621,6 +621,12 @@ function purgeBuiltin() {
 }
 purgeBuiltin();
 
+// 关闭 Node HTTP 默认 5 分钟整请求超时：推理模型流式对话与全托管批量生成常超过 5 分钟，
+// 单次空闲超时由 lib/llm.js 按块精确控制，避免 HTTP 层半途掐断连接导致前端报 network error。
+server.requestTimeout = 0;
+server.timeout = 0;
+server.keepAliveTimeout = 65000;
+
 server.listen(PORT, BIND, () => {
   require('./lib/backup').startAutoBackupScheduler();
   // 在线更新重启后的收尾：若状态文件里有一次待确认的重启且 HEAD 已是目标提交，标记为完成。
