@@ -579,6 +579,22 @@ const server = http.createServer((req, res) => {
       });
     return;
   }
+  // 在线更新：从远端仓库检查新提交，一键快进拉取、语法预检、重启，失败自动回滚。
+  // 默认只在本机回环绑定（桌面版）开启；对外部署需 FABULA_UPDATE_ENABLED=1 显式开启。
+  if (u.pathname === '/update' || u.pathname.startsWith('/update/')) {
+    const updatePage = require('./lib/update-page');
+    updatePage.handleUpdate(req, res, u.pathname, IPC_TOKEN, {
+      bind: BIND,
+      port: PORT,
+      onRestart: () => shutdown('UPDATE'),
+    })
+      .then((handled) => { if (!handled && !res.writableEnded) serveStatic(req, res, u.pathname); })
+      .catch((error) => {
+        console.log('[update] ERR', error && error.message);
+        if (!res.writableEnded) { res.writeHead(500); res.end('update error'); }
+      });
+    return;
+  }
   if (req.method === 'GET' || req.method === 'HEAD') {
     serveStatic(req, res, u.pathname);
     return;
@@ -607,6 +623,9 @@ purgeBuiltin();
 
 server.listen(PORT, BIND, () => {
   require('./lib/backup').startAutoBackupScheduler();
+  // 在线更新重启后的收尾：若状态文件里有一次待确认的重启且 HEAD 已是目标提交，标记为完成。
+  require('./lib/update-engine').finalizeBootIfPending()
+    .catch((error) => console.log('[update] 启动收尾检查失败:', error && error.message));
   const cfg = require('./lib/llm').activeChannel();
   const shownUrl = PUBLIC_URL || `http://${/^0\.0\.0\.0$/.test(BIND) ? '127.0.0.1' : BIND}:${PORT}`;
   console.log('┌──────────────────────────────────────────────────┐');

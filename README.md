@@ -259,6 +259,33 @@ node server.js
 - **导入已有稿件**（`/docs/import`，左栏「⇪ 导入已有稿件」）：把写了一半的 `.md` / `.txt` / `.markdown` / `.docx` 直接导进来变成可继续共创/评审/导出 Word 的文档项目。`.docx` 走 `lib/docx-probe.js` 还原标题层级与正文；文本按 Markdown 标题（`#`~`###`）或中文序号（`一、` / `第一章` / `（一）`）切分小节，识别不出标题时整份作为一节「正文」保留、不丢内容；全文只有一个中文序号标题（如一段「一、先做需求调研」+ 编号列表）时不当结构切，避免把编号列表拆碎。上限 200 万字，超了提示分卷。
 - **文档回收站**（`/trash` 的「文档」区）：删除文档项目与书籍一样是软删除（`doc_projects.deleted_at`），列表与 `getProject` 过滤掉，回收站里可一键恢复；「彻底删除」要过二次确认页（列清将删的小节/版本/素材/数据表/评审记录），并且**只有回收站里的项目才允许彻底删除**——安全边界写在 `purgeProject` 函数内部，不只是 UI 上的按钮。
 - **备份与恢复**（`/backup`，文档左栏与小说标题栏胶囊都常驻入口）：原来只有「导出全部数据」没有恢复入口。上传之前导出的 zip → 先校验（能解开、里面有 `fabula.db`、`integrity_check` 为 ok、含 `settings`/`books` 表）并展示备份里的书籍/文档/渠道数量 → 勾选确认二次确认 → **只写排队标记，重启服务时在开库之前才真正覆盖**（服务正在读写同一个库，半路替换只会两边都坏）。覆盖前用 `VACUUM INTO` 把当前库快照成 `writerx.backup-before-restore-<时间戳>.db`（保留最近 5 份），旧的书稿/版本/回收站目录改名到 `restore-old-<时间戳>/` 留底。备份里 `channel_key__%` 在导出时脱敏成 `***`，恢复后 Key 不回灌、需重填；当前 `config.json` 不会被覆盖。
+- **在线更新**（`/update`，小说标题栏胶囊、文档左栏、任务状态/小说档案/模型费用/技能广场导航都有「检查更新」入口，旁边是团队 GitHub 仓库地址按钮）：见下节。
+
+## 在线更新（/update）
+
+部署在服务器或本机时，不用再登机器手动 `git pull`：打开 `/update`（或点前端「检查更新」胶囊）即可看到当前提交、远端提交、落后的提交列表（更新日志）与本地改动状态，点「立即更新到最新版」一键完成。
+
+**更新流程**（`lib/update-engine.js` + `lib/update-page.js` + `scripts/update-runner.cjs`）：
+
+1. `git fetch origin --prune` 检查远端是否有新提交（只读，不改工作区）；
+2. 校验：部署目录有未提交改动（`git status --porcelain --untracked-files=no`）、本地与远端分叉、非 Git 仓库、fetch 失败都会拒绝更新并说明原因；
+3. `git pull --ff-only origin <当前分支>` 快进拉取（不会产生合并提交；`data/` 与 `config.json` 已在 `.gitignore`，不会被更新碰到）；
+4. 对本次改动过的 `.js/.cjs` 逐个 `node --check` 语法预检，不通过立即 `git reset --hard` 回滚；
+5. 重启生效：接口先返回 `303` 到等待页 `/update?updating=1`（轮询 `/update/status`），随后旧进程优雅退出；独立的更新助手 `scripts/update-runner.cjs` 等旧进程退出 → 拉起新服务 → 轮询 `/healthz`；健康检查超时则自动 `git reset --hard <更新前提交>` 回滚并拉起旧版，页面会显示「已回滚」；
+6. 新进程启动时 `finalizeBootIfPending()` 把状态文件里的待确认更新标记为 `done`（systemd/pm2/Docker 守护模式下由它收尾）。
+
+**开关与配置**：
+
+| 环境变量 | 说明 |
+|---|---|
+| `FABULA_UPDATE_ENABLED` | `1/true/yes` 强制开启，`0/false/no` 强制关闭。不设时默认：仅本机回环绑定（`BIND=127.0.0.1`，桌面版）开启，对外绑定（`BIND=0.0.0.0` 等）默认关闭——公网部署若确实要开，请先设访问口令（见「局域网访问与运行保障」）再显式开启。 |
+| `FABULA_UPDATE_RESTART` | 重启方式：`spawn`（裸跑 / `start.bat`，由更新助手拉起新进程，默认）、`exit`/`supervisor`（systemd / pm2 / Docker，只退出交给守护者）、`manual`/`none`（只拉取，提示手动重启）。不设时自动识别 systemd/pm2/容器。 |
+| `FABULA_UPDATE_HEALTH_TIMEOUT_MS` | 新版本健康检查等待时间，默认 `30000` 毫秒。 |
+| `FABULA_UPDATE_STATE` | 更新状态文件路径，默认 `data/update-state.json`（更新助手通过它交接）。 |
+
+- 运行状态与日志：`data/update-state.json`（`restarting`/`done`/`rolled-back`/`pulled`/`failed`）、`data/update.log`（更新助手日志）、`data/update-server.log`（助手拉起的新进程输出）。三者都在 `data/` 下，不入库。
+- **Docker 镜像部署不适用在线更新**：容器里的代码在镜像层内，`git pull` 不会持久化，请更新镜像后重建容器（`docker compose pull && docker compose up -d`）。只有从 Git 检出直接运行（`node server.js`、systemd、pm2、`start.bat`）的部署才用 `/update`。
+- **更新前建议**：重要数据先到 `/backup` 导出一份全量 zip（虽然 `data/` 不受更新影响，但回滚只回滚代码，不会回滚你在新版本里产生的数据）。
 
 ## 复刻范围
 
@@ -272,7 +299,7 @@ node server.js
 | 自建写作技能 / 技能导入导出（JSON/MD） | ✅ |
 | 敏感词检查、导入已有小说（txt/zip） | ✅ |
 | 登录 / 注册 / 会员次数 / 支付 | ❌ 官方服务，离线不可用（界面显示未登录，不影响写作） |
-| 技能广场（网上分享） / 云同步 / 更新器 | ❌ 官方服务，离线不可用（界面里对应入口会提示，或禁用） |
+| 技能广场（网上分享） / 云同步 / 更新器 | ❌ 官方服务，离线不可用（界面里对应入口会提示，或禁用；Fabula 自带 `/update` 从 GitHub 仓库更新，见「在线更新」） |
 | 网页搜索（webSearch） | ⚠️ 事件占位（提示不可用后照常生成） |
 
 ## 目录结构
@@ -281,7 +308,8 @@ node server.js
 replica/
 ├── server.js            主服务（静态前端 + IPC 后端，零 npm 依赖）
 ├── config.json          你的 API 配置
-├── lib/                 glue(shim)/db/llm/prompts/书源/命令注册
+├── lib/                 glue(shim)/db/llm/prompts/书源/命令注册/在线更新
+├── scripts/             update-runner.cjs（在线更新重启助手）
 ├── web/                 解包出的官方前端（index.html 被服务注入 Tauri 胶水）
 └── data/                SQLite 数据库、提示词库、书源配置、书籍正文、备份
 ```
