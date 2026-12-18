@@ -1,5 +1,9 @@
 # Fabula 离线版（不打包 · 不依赖官方账号/API）
 
+[![Team](https://img.shields.io/badge/Team-%E8%8A%82%E7%82%B9%E5%8A%A8%E5%8A%9B-1d4ed8)](https://github.com/Messersson/fabula)
+[![Repository](https://img.shields.io/badge/GitHub-Messersson%2Ffabula-181717?logo=github)](https://github.com/Messersson/fabula)
+[![Email](https://img.shields.io/badge/Email-L20240610%40outlook.com-0f766e)](mailto:L20240610@outlook.com)
+
 Fabula 是一个**纯本地 Web 写作应用**：
 前端资源解包自官方 exe（原样未改），后端用 Node 零依赖实现替代 Rust 侧；
 **AI 调用全部走你自己的 API（任何 OpenAI 兼容渠道）**，不连 mochang 的 hub，
@@ -292,6 +296,13 @@ replica/
 - **模型接口报错 4xx/5xx** → 服务端日志（终端窗口）会打印具体错误；确认 baseUrl 是 OpenAI 兼容格式且 key 有效。
 - **想用官方没列出的站点做书源** → 在 `data/sources.json` 按现有格式加（搜索/目录/正文选择器），重启生效。
 - **端口被占用** → `node server.js 17382`（第二个参数改端口）；浏览器对应改访问端口。
+
+## 团队与联系
+
+- **开发团队**：节点动力
+- **联系邮箱**：[L20240610@outlook.com](mailto:L20240610@outlook.com)
+- **项目仓库**：[https://github.com/Messersson/fabula](https://github.com/Messersson/fabula)
+- **问题反馈**：欢迎在仓库提 Issue / Pull Request，或直接邮件联系团队。
 
 ## 技术说明（备忘）
 

@@ -2,6 +2,20 @@
   "name": "fabula-offline",
   "version": "1.0.0",
   "private": true,
+  "description": "Fabula 离线版：纯本地 Web 写作应用（Node 零依赖后端 + 自有 OpenAI 兼容渠道）",
+  "author": "节点动力 <L20240610@outlook.com>",
+  "contributors": [
+    "节点动力 <L20240610@outlook.com>"
+  ],
+  "homepage": "https://github.com/Messersson/fabula#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Messersson/fabula.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Messersson/fabula/issues",
+    "email": "L20240610@outlook.com"
+  },
   "engines": {
     "node": ">=22.5"
   },
