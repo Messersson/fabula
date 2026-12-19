@@ -7,6 +7,7 @@ data/
 output/
 ppt_work/
 *.db
+!resources/writerx.seed.db
 *.db-wal
 *.db-shm
 *.log

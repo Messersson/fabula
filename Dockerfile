@@ -10,8 +10,10 @@ RUN apk add --no-cache git \
  && git config --system core.fileMode false
 
 # 复制全部受 Git 跟踪的源码与 .git（data/、config.json 等由 .dockerignore 排除）
+# 构建期执行一次 git checkout -- . 对齐索引（防止宿主机手改过 docker-compose.yml 等导致容器内工作区变脏）
 COPY . /app/
-RUN chmod +x /app/docker-entrypoint.sh \
+RUN git checkout -- . \
+ && chmod +x /app/docker-entrypoint.sh \
  && mkdir -p /app/runtime /app/data \
  && chown -R node:node /app
 
