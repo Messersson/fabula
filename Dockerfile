@@ -4,9 +4,10 @@ FROM node:22-alpine
 
 WORKDIR /app
 
-# 安装 git（容器内一键在线拉取更新需要）并配置安全目录
+# 安装 git（容器内一键在线拉取更新需要）并配置安全目录与忽略权限位差异（避免 chmod +x 造成假脏目录）
 RUN apk add --no-cache git \
- && git config --system --add safe.directory /app
+ && git config --system --add safe.directory /app \
+ && git config --system core.fileMode false
 
 # 复制全部受 Git 跟踪的源码与 .git（data/、config.json 等由 .dockerignore 排除）
 COPY . /app/
