@@ -214,6 +214,34 @@
     }
   }
 
+  function mountMoreTools(hdr, beforeNode) {
+    if (!hdr || document.getElementById('__wx_more_tools')) return;
+    ['__wx_trashlink', '__wx_backuplink', '__wx_updatelink'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.style.display = 'none';
+    });
+    const wrap = document.createElement('span');
+    wrap.id = '__wx_more_tools';
+    wrap.style.cssText = 'position:relative;display:inline-flex;align-items:center;margin-left:6px';
+    wrap.innerHTML = `<button type="button" class="__wx_upd_btn" style="padding:4px 10px">更多工具 ▾</button>
+      <div style="display:none;position:absolute;top:calc(100% + 6px);left:0;min-width:148px;background:#fff;border:1px solid #e5e7eb;border-radius:10px;box-shadow:0 10px 24px rgba(0,0,0,.12);padding:5px;z-index:9997;flex-direction:column;gap:2px">
+        <a href="/gateway" style="display:block;padding:6px 10px;border-radius:7px;font-size:12.5px;color:#1f2937;text-decoration:none">⚙️ 模型网关</a>
+        <a href="/status" style="display:block;padding:6px 10px;border-radius:7px;font-size:12.5px;color:#1f2937;text-decoration:none">📊 任务状态</a>
+        <a href="/backup" style="display:block;padding:6px 10px;border-radius:7px;font-size:12.5px;color:#1f2937;text-decoration:none">💾 备份与恢复</a>
+        <a href="/trash" style="display:block;padding:6px 10px;border-radius:7px;font-size:12.5px;color:#1f2937;text-decoration:none">🗑 回收站</a>
+        <a href="/update" style="display:block;padding:6px 10px;border-radius:7px;font-size:12.5px;color:#1f2937;text-decoration:none">🔄 更新详情</a>
+      </div>`;
+    const btn = wrap.querySelector('button');
+    const menu = wrap.querySelector('div');
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      menu.style.display = menu.style.display === 'flex' ? 'none' : 'flex';
+    };
+    document.addEventListener('click', () => { menu.style.display = 'none'; });
+    if (beforeNode && beforeNode.parentElement === hdr) hdr.insertBefore(wrap, beforeNode);
+    else hdr.appendChild(wrap);
+  }
+
   function mount() {
     const repoLink = document.getElementById('__wx_repolink');
     const hdr = (repoLink && repoLink.parentElement) || document.querySelector('.header');
@@ -226,11 +254,12 @@
       <button type="button" class="__wx_upd_btn" data-act="run" disabled>立即更新</button>`;
     group.querySelector('[data-act="check"]').onclick = handleCheck;
     group.querySelector('[data-act="run"]').onclick = handleRun;
-    if (repoLink && repoLink.parentElement === hdr) hdr.insertBefore(group, repoLink.nextSibling);
-    else hdr.appendChild(group);
-    const dupLink = document.getElementById('__wx_updatelink');
-    if (dupLink) dupLink.style.display = 'none';
-    renderControls();
+      if (repoLink && repoLink.parentElement === hdr) hdr.insertBefore(group, repoLink.nextSibling);
+      else hdr.appendChild(group);
+      const dupLink = document.getElementById('__wx_updatelink');
+      if (dupLink) dupLink.style.display = 'none';
+      mountMoreTools(hdr, repoLink);
+      renderControls();
   }
 
   loadCurrentVersion();

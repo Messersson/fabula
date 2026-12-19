@@ -175,12 +175,20 @@ function compressedFor(fp, stat, encoding) {
 
 function sendStaticFile(req, res, fp, ext) {
   const stat = fs.statSync(fp);
+  const hashed = HASHED_ASSET.test(path.basename(fp));
+  const etag = `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+  if (!hashed && req.headers['if-none-match'] === etag) {
+    res.writeHead(304, { ETag: etag, 'Cache-Control': 'public, max-age=0, must-revalidate' });
+    res.end();
+    return;
+  }
   const headers = {
     'Content-Type': MIME[ext] || 'application/octet-stream',
-    // 带 hash 的构建产物永不改变：长缓存；其余保持 no-store（可能被就地改）
-    'Cache-Control': HASHED_ASSET.test(path.basename(fp))
+    // 带 hash 的构建产物永不改变：长缓存；非 hash 资源用 ETag + must-revalidate 避免每次全量重传
+    'Cache-Control': hashed
       ? 'public, max-age=31536000, immutable'
-      : 'no-store',
+      : 'public, max-age=0, must-revalidate',
+    ETag: etag,
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
     'X-Frame-Options': 'DENY',
@@ -228,7 +236,7 @@ function serveStatic(req, res, pathname) {
     if (!html.includes('__WRITERX_GLUE__')) {
       html = html.replace(/<head>/i, '<head>' + inject).replace(/<!doctype html>/i, (m) => m + inject);
     }
-    res.writeHead(200, {
+    const headers = {
       'Content-Type': MIME['.html'],
       'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
       'Pragma': 'no-cache',
@@ -237,7 +245,18 @@ function serveStatic(req, res, pathname) {
       'X-Content-Type-Options': 'nosniff',
       'Referrer-Policy': 'no-referrer',
       'X-Frame-Options': 'DENY',
-    });
+    };
+    const accept = String(req.headers['accept-encoding'] || '');
+    if (/\bgzip\b/.test(accept)) {
+      const gz = zlib.gzipSync(Buffer.from(html, 'utf-8'));
+      headers['Content-Encoding'] = 'gzip';
+      headers['Vary'] = 'Accept-Encoding';
+      headers['Content-Length'] = gz.length;
+      res.writeHead(200, headers);
+      res.end(gz);
+      return;
+    }
+    res.writeHead(200, headers);
     res.end(html);
     return;
   }
@@ -278,15 +297,23 @@ async function handleIpc(req, res, cmd) {
   try { body = JSON.parse(Buffer.concat(chunks).toString('utf-8') || '{}'); } catch (e) {
     res.writeHead(400); res.end(JSON.stringify({ err: { message: 'bad json body' } })); return;
   }
+  if (req.socket && typeof req.socket.setNoDelay === 'function') req.socket.setNoDelay(true);
   const args = body.args || {};
-  const ctx = { send: (line) => { if (!res.writableEnded) res.write(line); } };
-  res.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
+  let headSent = false;
+  const ensureStreamHead = () => {
+    if (!headSent && !res.writableEnded) {
+      headSent = true;
+      res.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
+    }
+  };
+  const ctx = { send: (line) => { ensureStreamHead(); if (!res.writableEnded) res.write(line); } };
   let handler = registry.TABLE[cmd];
   if (!handler && String(cmd).startsWith('plugin:')) handler = (a, cx, n) => { // 插件桩
     const stub = require('./lib/handlers-misc').pluginStub(cmd, a);
     return stub;
   };
   if (!handler) {
+    ensureStreamHead();
     if (!res.writableEnded) res.write(JSON.stringify({ err: { message: `未知 IPC 命令: ${cmd}` } }) + '\n');
     if (!res.writableEnded) res.end();
     return;
@@ -295,11 +322,27 @@ async function handleIpc(req, res, cmd) {
   try {
     const result = await handler(args, ctx, cmd);
     if (!res.writableEnded && !ctx.sent) {
-      res.write(JSON.stringify({ r: result === undefined ? null : result }) + '\n');
+      const line = JSON.stringify({ r: result === undefined ? null : result }) + '\n';
+      if (!headSent && line.length > 1024 && /\bgzip\b/.test(String(req.headers['accept-encoding'] || ''))) {
+        const gz = zlib.gzipSync(Buffer.from(line, 'utf-8'));
+        headSent = true;
+        res.writeHead(200, {
+          'Content-Type': 'application/x-ndjson',
+          'Content-Encoding': 'gzip',
+          'Vary': 'Accept-Encoding',
+          'Content-Length': gz.length,
+          'Cache-Control': 'no-store',
+        });
+        res.end(gz);
+      } else {
+        ensureStreamHead();
+        res.write(line);
+      }
     }
     if (process.env.IPC_VERBOSE !== '0') console.log(`[ipc] ${cmd} OK ${Date.now() - t0}ms`);
   } catch (err) {
     const msg = err && err.message ? err.message : String(err);
+    ensureStreamHead();
     if (!res.writableEnded) res.write(JSON.stringify({ err: { message: msg } }) + '\n');
     console.log(`[ipc] ${cmd} ERR ${Date.now() - t0}ms: ${msg}`);
   } finally {

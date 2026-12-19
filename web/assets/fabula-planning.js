@@ -137,7 +137,7 @@
       rememberWorkspace();
       renderWorkspaceTabs();
       scheduleGlobalSessionsSync();
-    }, 100);
+    }, 350);
   };
 
   const parseIpcPacket = async (response) => {
@@ -163,7 +163,19 @@
     }
   };
 
+  const WORKSPACE_SYNC_PATHS = new Set([
+    '/ipc/list_books',
+    '/ipc/list_sessions',
+    '/ipc/create_book',
+    '/ipc/create_session',
+    '/ipc/rename_session',
+    '/ipc/delete_session',
+    '/ipc/gen_session_title',
+    '/ipc/apply_book_setup',
+  ]);
+
   const syncWorkspaceResponse = async (path, args, response) => {
+    if (!WORKSPACE_SYNC_PATHS.has(path) || args?.__fabulaGlobal) return;
     const result = await parseIpcPacket(response);
     if (path === '/ipc/list_books' && Array.isArray(result)) workspaceBooks = result;
     if (path === '/ipc/list_sessions' && args?.bookId && Array.isArray(result)) {
@@ -172,10 +184,17 @@
     if (path === '/ipc/create_book' && result?.id) workspaceBookId = String(result.id);
     if (path === '/ipc/create_session' && result?.id) {
       workspaceSessionId = String(result.id);
-      workspaceSessionsByBook = {};
+      const bid = args?.bookId || workspaceBookId;
+      if (bid) delete workspaceSessionsByBook[bid];
     }
-    if (['/ipc/rename_session', '/ipc/delete_session', '/ipc/save_message', '/ipc/gen_session_title', '/ipc/chat_stream'].includes(path)) {
-      workspaceSessionsByBook = {};
+    if (['/ipc/rename_session', '/ipc/delete_session', '/ipc/gen_session_title'].includes(path)) {
+      const bid = args?.bookId || workspaceBookId;
+      if (bid) delete workspaceSessionsByBook[bid];
+      else workspaceSessionsByBook = {};
+    }
+    if (path === '/ipc/apply_book_setup') {
+      booksCache = null;
+      workspaceBooks = [];
     }
     scheduleWorkspaceSync();
   };
@@ -988,10 +1007,11 @@
       ? books.find((item) => item.id === pending.bookId)
       : (() => {
         const title = String(pending.setupTitle || '').trim();
-        if (!title) return null;
-        return books
-          .filter((item) => item.title === title && Number(item.createdAt || 0) >= Number(pending.createdAt || 0) - 1000)
-          .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0))[0] || null;
+        const recent = books
+          .filter((item) => Number(item.createdAt || 0) >= Number(pending.createdAt || 0) - 2000)
+          .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+        if (!title) return recent[0] || null;
+        return recent.find((item) => item.title === title) || recent[0] || null;
       })();
     if (!book?.id) {
       schedulePendingSetup();
@@ -1038,7 +1058,16 @@
         const current = readPendingSetup();
         if (!current || current.runnerToken !== pending.runnerToken) return;
         if (await hasSetupDocs(book.id).catch(() => false)) break;
-        await new Promise((resolve) => window.setTimeout(resolve, 5000));
+        const saveBtn = Array.from(document.querySelectorAll('.booksetup__foot .btn-solid'))
+          .find((el) => !el.disabled && !el.dataset.wxAutoClicked && /全部保存并创建/.test(el.textContent || ''));
+        if (saveBtn) {
+          saveBtn.dataset.wxAutoClicked = '1';
+          reporter.setPhase('正在自动保存设定资料');
+          saveBtn.click();
+          await new Promise((resolve) => window.setTimeout(resolve, 1500));
+          continue;
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 3000));
       }
       if (!await hasSetupDocs(book.id).catch(() => false)) {
         pending.running = false;
@@ -1890,18 +1919,23 @@
   }, true);
 
   new MutationObserver((mutations) => {
-    if (mutations.length && mutations.every((mutation) => mutation.target instanceof Element && mutation.target.closest('.fabula-workspace-tabs'))) return;
+    if (mutations.length && mutations.every((mutation) => {
+      const el = mutation.target instanceof Element ? mutation.target : mutation.target?.parentElement;
+      return el && el.closest('.fabula-workspace-tabs, .msgscroll, .editorpane, .dock__compose');
+    })) return;
     scheduleInject();
     scheduleWorkspaceSync();
   }).observe(document.documentElement, { childList: true, subtree: true });
+  let lastFocusSyncAt = Date.now();
   window.addEventListener('focus', () => {
+    if (Date.now() - lastFocusSyncAt < 30000) return;
+    lastFocusSyncAt = Date.now();
     booksCache = null;
     workspaceBooks = [];
-    workspaceSessionsByBook = {};
     inject();
     injectSetup();
     injectAutopilotButton();
-    scheduleGlobalSessionsSync(0);
+    scheduleGlobalSessionsSync(200);
   });
   installCustomGenreFetchPatch();
   renderWorkspaceTabs();
