@@ -721,10 +721,15 @@
             && String(pending.setupTitle).trim() === String(requestArgs.title).trim();
           if (pending?.autoGenerate && (boundBookId === setupRequestBookId || (!boundBookId && titleMatches))) {
             pending.bookId = setupRequestBookId;
-            pending.running = false;
             pending.waitingForDocs = false;
-            writePendingSetup(pending);
-            schedulePendingSetup();
+            // 当前页面正有同一任务在跑时不要重置 running：它自己会在下一次轮询看到资料就绪并接着生成，
+            // 这里重置会再起一个定时器，两个实例同时调 batch_generate_full 会撞锁报错。
+            const activeHere = pending.running && pending.runnerToken === pendingSetupRunToken;
+            if (!activeHere) {
+              pending.running = false;
+              writePendingSetup(pending);
+              schedulePendingSetup();
+            }
             syncAutoSetupUi().catch(() => {});
           }
         }
@@ -1340,7 +1345,7 @@
         throw new Error('请先在章节计划中填写总章节数和每章字数');
       }
       if (!await hasSetupDocs(bookId)) {
-        throw new Error('请先完成 AI 共创并保存世界观、人物库和剧情大纲，再启动全 AI 托管');
+        throw new Error('请先完成 AI 共创并保存剧情大纲（以及世界观或人物库），再启动全 AI 托管');
       }
       const tree = await ipc('scan_tree', { bookId });
       const bodyGroup = tree.find((group) => group.groupDir === '正文') || { files: [] };
@@ -1497,9 +1502,9 @@
       hint: '开启后，会按当前章节窗口滚动规划，再逐章补齐细纲、生成正文并归档摘要与伏笔；已完成章节会保留，可随时中断后续写。',
     }
     : {
-      mini: '整理前先定容量',
-      auto: '整理后自动滚动规划并逐章生成正文',
-      hint: '开启后，会在资料库整理入库后按当前窗口滚动规划，再逐章补齐细纲、生成正文并归档；已完成章节会保留，可随时中断后续写。',
+      mini: '整理后直接开启全 AI 托管',
+      auto: '整理后自动开启全 AI 托管（逐章生成细纲和正文）',
+      hint: '默认开启：点「开始整理」后，AI 先把稿子整理成资料库并自动保存入库，随后按章节计划滚动规划，逐章补齐细纲、生成正文并归档；已完成章节会保留，可随时中断后续写。',
     };
 
   const rowLabelText = (row) => row?.querySelector('.nbopt__rowlabel')?.textContent.trim() || '';
@@ -1585,6 +1590,10 @@
     }
     addStyles();
     const copy = setupCopy(modal);
+    // 带稿共建默认就是「稿子 → 自动整理入库 → 全 AI 托管逐章生成细纲和正文」：
+    // 开关默认打开，章节计划给一份常用默认值（100 章 / 每章 3000 字），作者可改。
+    const bringDraft = isBringSettingsModal(modal);
+    const autoOn = bringDraft;
     const panel = document.createElement('section');
     panel.className = 'fabula-plan fabula-plan--setup';
     panel.innerHTML = `
@@ -1595,14 +1604,14 @@
       <div class="fabula-plan__grid">
         <label class="fabula-plan__field">
           <span class="fabula-plan__label">总章节</span>
-          <input class="fabula-plan__input" data-field="total" type="number" min="1" max="5000" inputmode="numeric" placeholder="120">
+          <input class="fabula-plan__input" data-field="total" type="number" min="1" max="5000" inputmode="numeric" placeholder="120" value="${bringDraft ? '100' : ''}">
         </label>
         <label class="fabula-plan__field">
           <span class="fabula-plan__label">每章字数</span>
-          <input class="fabula-plan__input" data-field="words" type="number" min="200" max="50000" step="100" inputmode="numeric" placeholder="3000">
+          <input class="fabula-plan__input" data-field="words" type="number" min="200" max="50000" step="100" inputmode="numeric" placeholder="3000" value="${bringDraft ? '3000' : ''}">
         </label>
       </div>
-      <button class="fabula-plan__toggle" type="button" data-auto="0" aria-pressed="false">${copy.auto}</button>
+      <button class="fabula-plan__toggle${autoOn ? ' is-on' : ''}" type="button" data-auto="${autoOn ? '1' : '0'}" aria-pressed="${autoOn ? 'true' : 'false'}">${copy.auto}</button>
       <div class="fabula-plan__hint">${copy.hint}</div>
       <div class="fabula-plan__status" role="status"></div>
     `;
