@@ -1452,6 +1452,12 @@
       if (!plan.totalChapters || !plan.chapterWords) {
         throw new Error('请先在章节计划中填写总章节数和每章字数');
       }
+      // 资料库还有「（待补）」或内容不足（带稿共建只给了书名/题材时常见）：先自动补全一轮再启动，
+      // 不让作者卡在「请先完成设定」上再回头手动折腾。
+      if (!await hasSetupDocs(bookId) || await setupDocsNeedFill(bookId).catch(() => false)) {
+        toast('资料库还有「（待补）」或内容不足，正在自动补全设定…', 'info');
+        await ipc('complete_book_setup', { bookId });
+      }
       if (!await hasSetupDocs(bookId)) {
         throw new Error('请先完成 AI 共创并保存剧情大纲（以及世界观或人物库），再启动全 AI 托管');
       }

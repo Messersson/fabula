@@ -79,6 +79,8 @@ test('资料库只剩「（待补）」或内容不足时，自动补全一轮�
     '补全只自动尝试一轮，避免无限循环');
   assert.ok(planning.includes('正在自动补全缺失的设定资料'),
     '补全期间要告知作者正在做什么');
+  assert.ok(planning.includes('if (!await hasSetupDocs(bookId) || await setupDocsNeedFill(bookId).catch(() => false))'),
+    '手动点「全 AI 托管」时资料不足也应先自动补全，而不是直接报错');
 });
 
 // 运行时验证 apply_book_setup 的 saved 标记：带稿共建的稿子只写了世界观或只写了人物时也能入库。
