@@ -83,6 +83,23 @@ test('资料库只剩「（待补）」或内容不足时，自动补全一轮�
     '手动点「全 AI 托管」时资料不足也应先自动补全，而不是直接报错');
 });
 
+test('两个模式不串台：AI 共创不会继承带稿共建的待执行托管', () => {
+  assert.ok(planning.includes('if (expectedTitle && expectedTitle !== actualTitle) return;'),
+    '绑定新书时书名必须一致（新书还没有书名也不算），否则待执行托管会挂到别的书上');
+  assert.ok(planning.includes('return recent.find((item) => item.title === title) || null;'),
+    '没绑定书时找不到同名书就继续等，不能回退到「最近创建的另一本书」');
+  assert.ok(!planning.includes('return recent.find((item) => item.title === title) || recent[0] || null;'),
+    '旧的 recent[0] 兜底会把带稿共建的托管串到 AI 共创的新书上');
+  assert.ok(planning.includes('if (!pending.bookId && elapsed > 10 * 60 * 1000)'),
+    '一直没绑定到书的待执行托管要过期作废');
+  assert.ok(planning.includes("requestArgs.skills.includes('新书共创')") && planning.includes('clearPendingSetup();'),
+    '开始新书共创时要清掉属于别的书、又没在运行的待执行托管');
+  assert.ok(planning.includes('resetSetupPanelDefaults(existing, bringDraft)'),
+    '同一弹窗从 AI 共创切到带稿共建（或反过来）时，要按当前模式重置开关与预填值');
+  assert.ok(planning.includes("panel.dataset.setupMode = bringDraft ? 'bring' : 'ai';"),
+    '面板要记住当前是哪个模式的默认值，避免两个模式互相串设置');
+});
+
 // 运行时验证 apply_book_setup 的 saved 标记：带稿共建的稿子只写了世界观或只写了人物时也能入库。
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fabula-bring-auto-'));
 process.env.FABULA_DATA_DIR = tempDir;

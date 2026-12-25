@@ -632,7 +632,9 @@
     if (pending.bookId && String(pending.bookId) !== String(bookId)) return;
     const expectedTitle = String(pending.setupTitle || '').trim();
     const actualTitle = String(title || '').trim();
-    if (expectedTitle && actualTitle && expectedTitle !== actualTitle) return;
+    // 有书名要求时，书名必须一致（新书还没书名也不算）：否则带稿共建遗留的待执行托管
+    // 会挂到 AI 共创 / 其它流程新建的书上，表现为「两个模式串台、开始后自己跑托管」。
+    if (expectedTitle && expectedTitle !== actualTitle) return;
     pending.bookId = String(bookId);
     if (actualTitle) pending.setupTitle = actualTitle;
     writePendingSetup(pending);
@@ -723,6 +725,13 @@
       const setupChatRequest = path === '/ipc/chat_stream'
         && Array.isArray(requestArgs.skills)
         && (requestArgs.skills.includes('设定整理') || requestArgs.skills.includes('新书共创'));
+      // 新书共创（AI 共创）开始时，带稿共建遗留的、没在运行的待执行托管如果属于别的书就作废，
+      // 否则它会留在 sessionStorage 里，之后被认领到新书上自己跑起来（两个模式串台）。
+      if (path === '/ipc/chat_stream' && Array.isArray(requestArgs.skills) && requestArgs.skills.includes('新书共创')) {
+        const stale = readPendingSetup();
+        const chatBookId = String(requestArgs.bookId || '');
+        if (stale && !stale.running && chatBookId && String(stale.bookId || '') !== chatBookId) clearPendingSetup();
+      }
       let setupChatAt = 0;
       if (setupChatRequest) {
         setupChatAt = Date.now();
@@ -1065,6 +1074,12 @@
       clearPendingSetup();
       return;
     }
+    // 一直没绑定到书的待执行托管（建书失败 / 用户换了别的模式）：10 分钟后作废，
+    // 免得之后新建的书被它认领、自己跑起托管。
+    if (!pending.bookId && elapsed > 10 * 60 * 1000) {
+      clearPendingSetup();
+      return;
+    }
     const books = await loadBooks();
     const book = pending.bookId
       ? books.find((item) => item.id === pending.bookId)
@@ -1073,8 +1088,9 @@
         const recent = books
           .filter((item) => Number(item.createdAt || 0) >= Number(pending.createdAt || 0) - 2000)
           .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+        // 有书名时必须精确匹配，找不到就继续等——绝不拿「最近创建的另一本书」顶替。
         if (!title) return recent[0] || null;
-        return recent.find((item) => item.title === title) || recent[0] || null;
+        return recent.find((item) => item.title === title) || null;
       })();
     if (!book?.id) {
       schedulePendingSetup();
@@ -1691,14 +1707,36 @@
     if (hint && hint.textContent !== copy.hint) hint.textContent = copy.hint;
   };
 
+  // 同一个弹窗节点从「AI 共创」切到「带稿共建」（或反过来）时面板会被复用：
+  // 文案要跟着换，开关与章节计划的默认值也要按当前模式重置，否则两个模式的设置会互相串。
+  const resetSetupPanelDefaults = (panel, bringDraft) => {
+    const mode = bringDraft ? 'bring' : 'ai';
+    if (panel.dataset.setupMode === mode) return;
+    panel.dataset.setupMode = mode;
+    const toggle = panel.querySelector('.fabula-plan__toggle');
+    if (toggle) {
+      toggle.dataset.auto = bringDraft ? '1' : '0';
+      toggle.classList.toggle('is-on', bringDraft);
+      toggle.setAttribute('aria-pressed', String(bringDraft));
+    }
+    const total = panel.querySelector('.fabula-plan__input[data-field="total"]');
+    const words = panel.querySelector('.fabula-plan__input[data-field="words"]');
+    if (total) total.value = bringDraft ? '100' : '';
+    if (words) words.value = bringDraft ? '3000' : '';
+    const status = panel.querySelector('.fabula-plan__status');
+    if (status) { status.className = 'fabula-plan__status'; status.textContent = ''; }
+  };
+
   const buildSetupPanel = (modal) => {
     if (!isSetupModal(modal)) return;
+    const bringDraft = isBringSettingsModal(modal);
     document.querySelectorAll('.modal .fabula-plan--setup').forEach((panel) => {
       if (panel.closest('.modal') !== modal) panel.remove();
     });
     const existing = modal.querySelector('.fabula-plan--setup');
     if (existing) {
       updateSetupPanelCopy(modal, existing);
+      resetSetupPanelDefaults(existing, bringDraft);
       placeSetupPanel(modal, existing);
       return;
     }
@@ -1706,10 +1744,10 @@
     const copy = setupCopy(modal);
     // 带稿共建默认就是「稿子 → 自动整理入库 → 全 AI 托管逐章生成细纲和正文」：
     // 开关默认打开，章节计划给一份常用默认值（100 章 / 每章 3000 字），作者可改。
-    const bringDraft = isBringSettingsModal(modal);
     const autoOn = bringDraft;
     const panel = document.createElement('section');
     panel.className = 'fabula-plan fabula-plan--setup';
+    panel.dataset.setupMode = bringDraft ? 'bring' : 'ai';
     panel.innerHTML = `
       <div class="fabula-plan__head">
         <span class="fabula-plan__title">章节计划</span>
