@@ -45,9 +45,19 @@ const CHAPTER_HTML = `<!doctype html><html><body>
   </div>
 </body></html>`;
 
+let flakyHits = 0;
+
 before(async () => {
   server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://localhost');
+    if (url.pathname === '/flaky') {
+      // 模拟书源站首个连接被直接重置（旧域名 shukuge.com 的典型表现）：第一次掐断，第二次正常返回
+      flakyHits++;
+      if (flakyHits === 1) { req.socket.destroy(); return; }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<html><body>重试成功</body></html>');
+      return;
+    }
     if (url.pathname === '/search') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       res.end(SEARCH_HTML);
@@ -140,4 +150,35 @@ test('非 http(s) 地址与全部失败都会被拒绝', async () => {
     chapters: [{ name: '坏章', url: `${baseUrl}/missing.html` }],
     onEvent: null,
   }, { send: () => {} }), /全部章节抓取失败/);
+});
+
+test('连接被重置时自动重试，第二次成功', async () => {
+  flakyHits = 0;
+  const html = await sourcesEngine.fetchHtml(`${baseUrl}/flaky`);
+  assert.match(html, /重试成功/);
+  assert.equal(flakyHits, 2, '第一次被重置后应重试一次');
+});
+
+test('内置书源换域名：版本更高的内置配置覆盖本地旧配置，但保留作者关闭状态', () => {
+  const merged = sourcesEngine.mergeSources(
+    [
+      { id: 'shukuge', name: 'shukuge.com', baseUrl: 'http://www.shukuge.com/', version: 1, enabled: false },
+      { id: 'mine', name: '我的自定义源', baseUrl: 'http://127.0.0.1/', version: 1, enabled: true },
+    ],
+    [{ id: 'shukuge', name: 'shukuge.info', baseUrl: 'http://www.shukuge.info/', version: 9, enabled: true }],
+  );
+  const shukuge = merged.find((s) => s.id === 'shukuge');
+  assert.equal(shukuge.baseUrl, 'http://www.shukuge.info/');
+  assert.equal(shukuge.version, 9);
+  assert.equal(shukuge.enabled, false, '作者手动关掉的书源升级后仍保持关闭');
+  assert.ok(merged.find((s) => s.id === 'mine'), '自定义书源不受影响');
+});
+
+test('内置书源已指向 shukuge.info，搜索与目录选择器可用', () => {
+  const bundled = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'resources', 'sources.json'), 'utf-8'));
+  const src = bundled.find((s) => s.id === 'shukuge');
+  assert.ok(src, '缺少 shukuge 内置书源');
+  assert.match(src.baseUrl, /shukuge\.info/);
+  assert.match(src.search.url, /shukuge\.info/);
+  assert.ok(Number(src.version) >= 9, '升 version 才能在本地旧配置上自动生效');
 });

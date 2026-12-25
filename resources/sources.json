@@ -1,11 +1,11 @@
 [
   {
     "id": "shukuge",
-    "name": "shukuge.com",
-    "baseUrl": "http://www.shukuge.com/",
+    "name": "shukuge.info",
+    "baseUrl": "http://www.shukuge.info/",
     "charset": "",
     "search": {
-      "url": "http://www.shukuge.com/Search?wd={{key}}",
+      "url": "http://www.shukuge.info/Search?wd={{key}}",
       "item": "div.listitem",
       "name": ".bookdesc h2",
       "link": ".bookdesc a",
@@ -27,6 +27,6 @@
     },
     "enabled": true,
     "remote": true,
-    "version": 8
+    "version": 9
   }
 ]
