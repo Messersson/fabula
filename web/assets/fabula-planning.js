@@ -606,6 +606,18 @@
     return outline.length >= 80 && (worldview.length >= 80 || characters.length >= 80);
   };
 
+  // 资料库里还留着「（待补）」占位（模型整理时没补全）：需要再自动补全一轮设定。
+  const setupDocsNeedFill = async (bookId) => {
+    if (!bookId) return false;
+    const read = async (name) => String(await ipc('read_file', { bookId, group: '设定', name }).catch(() => '') || '');
+    const [outline, worldview, characters] = await Promise.all([
+      read('剧情大纲.md'),
+      read('世界观.md'),
+      read('人物库.md'),
+    ]);
+    return [outline, worldview, characters].some((text) => /[（(]\s*待补\s*[）)]/.test(text));
+  };
+
   const readPendingSetup = () => {
     try { return JSON.parse(sessionStorage.getItem(PENDING_SETUP_KEY) || 'null'); } catch { return null; }
   };
@@ -1109,7 +1121,9 @@
       while (Date.now() < until) {
         const current = readPendingSetup();
         if (!current || current.runnerToken !== pending.runnerToken) return;
-        if (await hasSetupDocs(book.id).catch(() => false)) break;
+        const docsReady = await hasSetupDocs(book.id).catch(() => false);
+        const needsFill = await setupDocsNeedFill(book.id).catch(() => false);
+        if (docsReady && (!needsFill || pending.completionTried)) break;
         // 设定整理这一轮已经结束却没产出资料库卡片（模型没按 JSON 输出 / 渠道报错 / 断线）：
         // 再等下去只会空转到超时，直接退出自动模式并说清原因。追问/下一步卡不算失败（共创要多轮问答）。
         if (setupStreamState.finished && setupStreamState.at >= pendingSince - 2000
@@ -1137,6 +1151,31 @@
           saveBtn.click();
           await new Promise((resolve) => window.setTimeout(resolve, 1500));
           continue;
+        }
+        // 资料库已保存但还是「（待补）」或内容太短：自动再补全一轮设定，补完继续全 AI 托管。
+        const savedCard = document.querySelector('.booksetup--done');
+        if (savedCard && setupStreamState.ok && !pending.completionTried) {
+          pending.completionTried = true;
+          pending.completionAt = Date.now();
+          writePendingSetup(pending);
+          reporter.setPhase('正在自动补全缺失的设定资料');
+          toast('资料库还有「（待补）」或内容不足，正在自动补全设定…', 'info');
+          try {
+            await ipc('complete_book_setup', { bookId: book.id });
+          } catch (error) {
+            clearPendingSetup();
+            reporter.finish(null, '设定补全失败');
+            toast(`设定补全失败：${error instanceof Error ? error.message : error}，已退出自动模式；章节计划已保存`, 'error');
+            return;
+          }
+          continue;
+        }
+        // 补全过一轮仍不够：别空等到超时。
+        if (pending.completionTried && pending.completionAt && Date.now() - Number(pending.completionAt) > 20000) {
+          clearPendingSetup();
+          reporter.finish(null, '设定资料不足');
+          toast('设定补全后内容仍不足以启动全 AI 托管（需要剧情大纲 ≥80 字，且世界观或人物库至少一份 ≥80 字）；章节计划已保存，可补充设定后手动启动「全 AI 托管」', 'error');
+          return;
         }
         await new Promise((resolve) => window.setTimeout(resolve, 3000));
       }

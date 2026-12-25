@@ -70,6 +70,17 @@ test('设定整理失败/未产出卡片时不再空等到超时，自动保存�
     '追问/下一步卡不算失败（新书共创需要多轮问答）');
 });
 
+test('资料库只剩「（待补）」或内容不足时，自动补全一轮再继续全托管', () => {
+  assert.ok(planning.includes('const setupDocsNeedFill = async (bookId) => {'),
+    '需要识别资料库里残留的「（待补）」占位');
+  assert.ok(planning.includes("ipc('complete_book_setup', { bookId: book.id })"),
+    '资料库不足时要调用补全接口再继续');
+  assert.ok(planning.includes('pending.completionTried = true'),
+    '补全只自动尝试一轮，避免无限循环');
+  assert.ok(planning.includes('正在自动补全缺失的设定资料'),
+    '补全期间要告知作者正在做什么');
+});
+
 // 运行时验证 apply_book_setup 的 saved 标记：带稿共建的稿子只写了世界观或只写了人物时也能入库。
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fabula-bring-auto-'));
 process.env.FABULA_DATA_DIR = tempDir;

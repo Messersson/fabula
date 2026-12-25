@@ -126,7 +126,8 @@ test('设定整理跑完整工作流：有纯 JSON 契约，散文原稿也不�
   const structured = await runTurn({
     bookId: book.id, message: '这是我写好的设定，整理成资料库', skills: ['设定整理'], reply: SETUP_ARTIFACT,
   });
-  assert.match(structured.prompts[0], /只整理，不发明/, '要带上 setup_ingest 的完整工作流');
+  assert.match(structured.prompts[0], /以作者为准/, '要带上 setup_ingest 的完整工作流（忠于作者原文）');
+  assert.match(structured.prompts[0], /按题材合理补全/, '作者没写到的设定要按题材补全，不能只留（待补）');
   assert.match(structured.prompts[0], /"nextSteps"/, '整理完必须给下一步方向');
   assert.ok(structured.result.bookSetup, '结构化产出照常成设定卡');
   assert.ok(structured.result.nextSteps.length >= 2);
@@ -359,4 +360,64 @@ test('小说侧：随口一问不转 ask 卡片（那属于交谈，不是让作
     reply: '这一章的冲突确实弱了点，你觉得呢？要不我们先把对手的动机补实。',
   });
   assert.ok(!result || !result.ask || !result.ask.options, '没有候选答案就不该出卡片');
+});
+
+// ---------- 带稿共建：整理出的资料库全是「（待补）」时自动补全 ----------
+
+test('completeBookSetup：按书名/题材把「（待补）」补全并写回三份设定文件', async () => {
+  const book = core.createBook({ title: '文明', genre: '科幻', pov: '第三人称' });
+  core.writeFileTo({ bookId: book.id, group: '设定', name: '世界观.md', content: '# 世界观\n## 力量体系\n（待补）\n## 主要势力\n（待补）' });
+  core.writeFileTo({ bookId: book.id, group: '设定', name: '剧情大纲.md', content: '# 剧情大纲\n## 结局锚点\n（待补）' });
+  const prompts = [];
+  llm.chatCompletion = async function* (options) {
+    prompts.push(options.messages.map((m) => String(m.content || '')).join('\n'));
+    yield { type: 'delta', text: SETUP_ARTIFACT };
+    yield { type: 'meta', usage: { prompt_tokens: 5, completion_tokens: 6 }, finishReason: 'stop' };
+  };
+  const res = await ai.completeBookSetup({ bookId: book.id });
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.written.map((w) => w.name).sort(), ['世界观.md', '人物库.md', '剧情大纲.md'].sort());
+  assert.match(prompts[0], /按题材合理补全/, '补全调用要带上设定整理工作流');
+  assert.match(prompts[0], /书名：《文明》/, '要把书名/题材交给模型');
+  const worldview = core.readFileFrom({ bookId: book.id, group: '设定', name: '世界观.md' });
+  assert.match(worldview, /灵视每次使用折寿一小时/);
+  assert.doesNotMatch(worldview, /（待补）/);
+  const characters = core.readFileFrom({ bookId: book.id, group: '设定', name: '人物库.md' });
+  assert.match(characters, /沈砚/);
+});
+
+test('completeBookSetup：模型没返回可用 JSON 时明确报错，不静默成功', async () => {
+  const book = core.createBook({ title: '文明-失败', genre: '科幻', pov: '第三人称' });
+  llm.chatCompletion = async function* () {
+    yield { type: 'delta', text: '好的，我补全了一下设定。' };
+    yield { type: 'meta', usage: { prompt_tokens: 5, completion_tokens: 6 }, finishReason: 'stop' };
+  };
+  await assert.rejects(() => ai.completeBookSetup({ bookId: book.id }), /设定补全失败/);
+});
+
+test('completeBookSetup：补全后同步更新对话里的设定卡片，刷新不再显示「（待补）」', async () => {
+  const book = core.createBook({ title: '文明-卡片', genre: '科幻', pov: '第三人称' });
+  const session = core.createSession({ bookId: book.id, title: '带稿共建' });
+  const draft = JSON.stringify({
+    titles: ['文明'], genre: '科幻',
+    worldview: '# 世界观\n## 力量体系\n（待补）',
+    characters: [{ name: '（待补）' }],
+    synopsis: '# 剧情大纲\n## 结局锚点\n（待补）',
+  });
+  await runTurn({ bookId: book.id, sessionId: session.id, message: '整理设定', skills: ['设定整理'], reply: draft });
+  core.writeFileTo({ bookId: book.id, group: '设定', name: '世界观.md', content: '# 世界观\n## 力量体系\n（待补）' });
+  core.writeFileTo({ bookId: book.id, group: '设定', name: '剧情大纲.md', content: '# 剧情大纲\n## 结局锚点\n（待补）' });
+  llm.chatCompletion = async function* () {
+    yield { type: 'delta', text: SETUP_ARTIFACT };
+    yield { type: 'meta', usage: { prompt_tokens: 5, completion_tokens: 6 }, finishReason: 'stop' };
+  };
+  await ai.completeBookSetup({ bookId: book.id });
+  const card = core.listMessages({ sessionId: session.id })
+    .filter((m) => m.role === 'assistant')
+    .map((m) => m.result)
+    .find((r) => r && r.bookSetup);
+  assert.ok(card, '应有设定卡片消息');
+  assert.equal(card.bookSetup.saved, true);
+  assert.ok(card.bookSetup.files.length >= 3);
+  assert.ok(card.bookSetup.files.every((f) => !/（待补）/.test(f.content)), '卡片里的设定内容也要更新成补全后的版本');
 });
