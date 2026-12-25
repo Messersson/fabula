@@ -6,6 +6,9 @@
   let injectTimer = null;
   let pendingSetupTimer = null;
   let pendingSetupRunToken = '';
+  // 设定整理（带稿共建 / 新书共创）那一轮对话流的收尾状态：
+  // 用来判断「整理完了却没产出资料库卡片」，避免自动托管空等到超时。
+  let setupStreamState = { at: 0, finished: false, ok: false, progress: false, error: '' };
   let fetchPatched = false;
   let workspaceBookId = '';
   let workspaceSessionId = '';
@@ -705,8 +708,46 @@
       } catch {}
       const setupRequestBookId = path === '/ipc/apply_book_setup' ? String(requestArgs.bookId || '') : '';
       const setupFinalized = path === '/ipc/apply_book_setup' && !!String(requestArgs.title || '').trim();
+      const setupChatRequest = path === '/ipc/chat_stream'
+        && Array.isArray(requestArgs.skills)
+        && (requestArgs.skills.includes('设定整理') || requestArgs.skills.includes('新书共创'));
+      let setupChatAt = 0;
+      if (setupChatRequest) {
+        setupChatAt = Date.now();
+        setupStreamState = { at: setupChatAt, finished: false, ok: false, progress: false, error: '' };
+      }
       return nativeFetch(input, init).then(async (response) => {
         syncWorkspaceResponse(path, requestArgs, response).catch(() => {});
+        if (setupChatRequest) {
+          // 后台读一份克隆流，只判断这一轮有没有产出 bookSetup 卡片、有没有报错；
+          // 不消费原响应，前端照常渲染。
+          response.clone().text().then((text) => {
+            if (setupStreamState.at !== setupChatAt) return;
+            let ok = false;
+            let progress = false;
+            let error = '';
+            for (const line of text.split(/\r?\n/)) {
+              const trimmed = line.trim();
+              if (!trimmed) continue;
+              let packet = null;
+              try { packet = JSON.parse(trimmed); } catch { continue; }
+              const ev = packet && packet.e;
+              if (!ev) continue;
+              if (ev.type === 'result' && ev.result) {
+                const r = ev.result;
+                if (r.bookSetup && Array.isArray(r.bookSetup.files) && r.bookSetup.files.length) ok = true;
+                // 追问卡 / 下一步按钮说明这一轮还有互动（新书共创要多轮问答），不算失败。
+                if (r.ask || (Array.isArray(r.nextSteps) && r.nextSteps.length)) progress = true;
+              }
+              if (ev.type === 'error') error = String(ev.message || '生成失败');
+            }
+            setupStreamState = { at: setupChatAt, finished: true, ok, progress, error };
+          }).catch(() => {
+            if (setupStreamState.at === setupChatAt) {
+              setupStreamState = { at: setupChatAt, finished: true, ok: false, progress: false, error: '读取整理结果失败' };
+            }
+          });
+        }
         if (path === '/ipc/create_book' && response.ok) {
           try {
             const created = await parseIpcPacket(response.clone());
@@ -751,6 +792,11 @@
         } catch {
           return response;
         }
+      }).catch((err) => {
+        if (setupChatRequest && setupStreamState.at === setupChatAt) {
+          setupStreamState = { at: setupChatAt, finished: true, ok: false, error: String(err?.message || '网络错误') };
+        }
+        throw err;
       });
     };
   };
@@ -1059,14 +1105,34 @@
       reporter.setPhase('等待设定资料就绪');
       toast('已记录自动滚动规划与正文生成：等设定入库后开始', 'info');
       const until = Date.now() + 8 * 60 * 1000;
+      const pendingSince = Number(pending.createdAt || 0);
       while (Date.now() < until) {
         const current = readPendingSetup();
         if (!current || current.runnerToken !== pending.runnerToken) return;
         if (await hasSetupDocs(book.id).catch(() => false)) break;
+        // 设定整理这一轮已经结束却没产出资料库卡片（模型没按 JSON 输出 / 渠道报错 / 断线）：
+        // 再等下去只会空转到超时，直接退出自动模式并说清原因。追问/下一步卡不算失败（共创要多轮问答）。
+        if (setupStreamState.finished && setupStreamState.at >= pendingSince - 2000
+          && (setupStreamState.error || (!setupStreamState.ok && !setupStreamState.progress))) {
+          const reason = setupStreamState.error ? `：${setupStreamState.error}` : '（没有生成资料库卡片）';
+          clearPendingSetup();
+          reporter.finish(null, '设定整理未完成');
+          toast(`设定整理未完成${reason}，已退出自动模式；章节计划已保存，可重新整理或手动启动「全 AI 托管」`, 'error');
+          return;
+        }
+        // 点了「开始整理」两分钟还发不出设定整理请求（建书/发消息失败），也别干等。
+        if (setupStreamState.at < pendingSince - 2000 && Date.now() - pendingSince > 2 * 60 * 1000) {
+          clearPendingSetup();
+          reporter.finish(null, '设定整理未开始');
+          toast('没能开始整理设定（建书或发送消息失败），已退出自动模式；章节计划已保存，请重试', 'error');
+          return;
+        }
         const saveBtn = Array.from(document.querySelectorAll('.booksetup__foot .btn-solid'))
-          .find((el) => !el.disabled && !el.dataset.wxAutoClicked && /全部保存并创建/.test(el.textContent || ''));
+          .find((el) => !el.disabled && /全部保存并创建/.test(el.textContent || '')
+            && (!el.dataset.wxAutoClicked || Date.now() - Number(el.dataset.wxAutoClicked) > 15000));
         if (saveBtn) {
-          saveBtn.dataset.wxAutoClicked = '1';
+          // 15 秒内只自动点一次；保存失败（资料库还没写进去）时允许再试，而不是一次失败就永远卡住。
+          saveBtn.dataset.wxAutoClicked = String(Date.now());
           reporter.setPhase('正在自动保存设定资料');
           saveBtn.click();
           await new Promise((resolve) => window.setTimeout(resolve, 1500));
@@ -1078,7 +1144,10 @@
         pending.running = false;
         pending.waitingForDocs = true;
         writePendingSetup(pending);
-        toast('整书计划已保存；设定入库后会自动滚动规划并逐章生成正文', 'info');
+        const savedCard = document.querySelector('.booksetup--done');
+        toast(savedCard
+          ? '资料库已保存，但内容还不足以启动全 AI 托管（需要剧情大纲 ≥80 字，且世界观或人物库至少一份 ≥80 字）；补齐后会自动继续'
+          : '整书计划已保存；设定入库后会自动滚动规划并逐章生成正文', 'info');
         return;
       }
       const currentPending = readPendingSetup();

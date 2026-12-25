@@ -55,6 +55,21 @@ test('设定就绪判据三处一致：剧情大纲 ≥80 字 + 世界观或人�
     '旧的三份文档全齐判据不应再出现');
 });
 
+test('设定整理失败/未产出卡片时不再空等到超时，自动保存失败可重试', () => {
+  assert.ok(planning.includes('const setupChatRequest = path === \'/ipc/chat_stream\''),
+    '需要识别设定整理那一轮对话流');
+  assert.ok(planning.includes('setupStreamState = { at: setupChatAt, finished: true, ok, progress, error };'),
+    '需要记录这一轮是否产出 bookSetup 卡片 / 是否有追问卡 / 是否报错');
+  assert.ok(planning.includes('设定整理未完成'),
+    '整理失败时应退出自动模式并提示原因');
+  assert.ok(planning.includes('(!el.dataset.wxAutoClicked || Date.now() - Number(el.dataset.wxAutoClicked) > 15000)'),
+    '自动保存按钮点过一次后，15 秒仍没入库应允许再点，而不是一次失败就永远卡住');
+  assert.ok(planning.includes('资料库已保存，但内容还不足以启动全 AI 托管'),
+    '资料库内容不足超时时应说清缺什么');
+  assert.ok(planning.includes('!setupStreamState.ok && !setupStreamState.progress'),
+    '追问/下一步卡不算失败（新书共创需要多轮问答）');
+});
+
 // 运行时验证 apply_book_setup 的 saved 标记：带稿共建的稿子只写了世界观或只写了人物时也能入库。
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fabula-bring-auto-'));
 process.env.FABULA_DATA_DIR = tempDir;
