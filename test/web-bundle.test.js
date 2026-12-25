@@ -149,7 +149,7 @@ test('风格蒸馏弹窗被书源面板撑高后，底部「开始蒸馏」按�
   const injected = typeof glue === 'function' ? glue() : String(glue);
   assert.ok(injected.includes('.modal.dsrc-host{'), '缺少宿主弹窗高度限制样式');
   assert.ok(injected.includes('max-height:calc(100vh - 32px)'), '弹窗没有视口高度上限');
-  assert.ok(injected.includes('.modal.dsrc-host .mtool__scroll{'), '中间内容区需要独立滚动');
-  assert.ok(injected.includes('.modal.dsrc-host .mtool__foot{'), '底部按钮区需要固定可见');
+  assert.ok(injected.includes('.modal.dsrc-host{max-height:calc(100vh - 32px);max-height:calc(100dvh - 32px);overflow-y:auto'), '弹窗需限高并整体可滚动');
+  assert.ok(injected.includes('.modal.dsrc-host .modal__foot{position:sticky;bottom:0'), '底部按钮区需要 sticky 常驻可见');
   assert.ok(injected.includes("host.dialog.classList.add('dsrc-host')"), '挂载书源面板时要标记宿主弹窗');
 });
