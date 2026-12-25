@@ -131,3 +131,13 @@ test('同一工作台内：没声明适用任务的技能对所有任务可见',
     '未声明范围的技能应视为通用，而不是只用于聊天');
   assert.ok(!js.includes('?["humanize"]:["chat"]}'), '旧回退（只用于聊天）不能回来');
 });
+
+test('IPC token 失效（403）时任何脚本的 /ipc/ 请求都会自动强刷一次', () => {
+  // 服务重启/在线更新后 IPC token 会变：旧标签页里注入脚本（书源搜索、章节计划等）各自写的 fetch
+  // 拿到 403 只会显示「IPC 授权失效」，页面不会自己刷新——书源下拉就空了。
+  const glue = require('../lib/glue');
+  const injected = typeof glue === 'function' ? glue() : String(glue);
+  assert.ok(injected.includes('__wxIpcFetchWrapped'), '缺少统一的 /ipc/ 403 自动刷新包装');
+  assert.ok(injected.includes('resp.status === 403 && !window.__wxReloading'), '403 时只强刷一次，避免死循环');
+  assert.ok(injected.includes('页面授权已过期'), '注入脚本遇到 403 要给明确提示');
+});
